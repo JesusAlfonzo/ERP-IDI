@@ -1,4 +1,6 @@
 import { prisma } from '../config/prisma.js';
+import { pingRedis } from '../config/redis.js';
+import { getSocketStats } from '../config/socket.js';
 
 export const checkSystemStatus = async () => {
   let dbStatus = 'DISCONNECTED';
@@ -12,9 +14,14 @@ export const checkSystemStatus = async () => {
     console.error('Error al conectar con la base de datos:', error);
   }
 
+  const redisStatus = await pingRedis();
+  const websocket = getSocketStats();
+
   return {
     status: dbStatus === 'CONNECTED' ? 'OK' : 'DEGRADED',
     database: dbStatus,
+    redis: redisStatus,
+    websocket,
     timestamp: new Date().toISOString(),
     message:
       dbStatus === 'CONNECTED'

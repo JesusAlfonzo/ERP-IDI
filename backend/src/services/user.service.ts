@@ -1,5 +1,7 @@
 import { prisma } from '../config/prisma.js';
 import bcrypt from 'bcrypt';
+import { TokenRevocationService } from './token-revocation.service.js';
+import { RealtimeService } from './realtime.service.js';
 
 export interface CreateUserDTO {
   username: string;
@@ -130,7 +132,7 @@ export class UserService {
       passwordHash = await bcrypt.hash(data.password, 10);
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const requestedRoleIds =
         data.roleIds ??
         (data.roles
@@ -189,6 +191,23 @@ export class UserService {
         select: userSafeSelect,
       });
     });
+
+    const shouldRevoke =
+      data.isActive === false ||
+      Boolean(data.password) ||
+      Boolean(data.roles) ||
+      Boolean(data.roleIds);
+
+    if (shouldRevoke) {
+      await TokenRevocationService.revokeAllUserTokens(userId);
+      const reason =
+        data.isActive === false
+          ? 'Tu cuenta ha sido deshabilitada por un administrador.'
+          : 'Tus permisos o credenciales fueron actualizados. Inicia sesión nuevamente.';
+      RealtimeService.forceLogoutUser(userId, reason);
+    }
+
+    return result;
   }
 
   static async resetPassword(userId: number, newPassword: string) {
@@ -199,6 +218,11 @@ export class UserService {
     if (!user) throw new Error(`Usuario con ID ${userId} no encontrado`);
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await prisma.user.update({ where: { id: userId }, data: { passwordHash } });
+    await TokenRevocationService.revokeAllUserTokens(userId);
+    RealtimeService.forceLogoutUser(
+      userId,
+      'Un administrador restableció tu contraseña. Inicia sesión nuevamente.'
+    );
   }
 
   /**
@@ -217,7 +241,7 @@ export class UserService {
       throw new Error(`Usuario con ID ${userId} no encontrado`);
     }
 
-    return prisma.$transaction(async (tx) => {
+    const updated = await prisma.$transaction(async (tx) => {
       if (roleIds.length === 0) {
         throw new Error('El usuario debe conservar al menos un rol');
       }
@@ -255,6 +279,13 @@ export class UserService {
         select: userSafeSelect,
       });
     });
+
+    await TokenRevocationService.revokeAllUserTokens(userId);
+    RealtimeService.forceLogoutUser(
+      userId,
+      'Tus roles de acceso fueron modificados. Inicia sesión nuevamente.'
+    );
+    return updated;
   }
 
   /**

@@ -7,6 +7,15 @@ import {
   PaymentStatus,
   PurchaseRequisitionStatus,
 } from '@prisma/client';
+import { CacheService } from './cache.service.js';
+
+const DASHBOARD_METRICS_TTL_SEC = 45;
+const DASHBOARD_NOTIFICATIONS_TTL_SEC = 30;
+
+function buildDashboardUserKey(prefix: string, user: DashboardUserContext): string {
+  const rolesKey = [...user.roles].sort().join(',') || 'none';
+  return `dashboard:${prefix}:u:${user.id}:r:${rolesKey}`;
+}
 
 export interface DashboardUserContext {
   id: number;
@@ -24,13 +33,35 @@ export interface SystemNotification {
 }
 
 export class DashboardService {
+  static async invalidateCache(): Promise<void> {
+    await CacheService.delByPattern('dashboard:*');
+  }
+
   static async getNotifications(
     user: DashboardUserContext,
     dismissedIds: string[] = []
   ): Promise<SystemNotification[]> {
+    const cacheKey = buildDashboardUserKey('notifications', user);
+    const allNotifications = await CacheService.getOrSet(
+      cacheKey,
+      DASHBOARD_NOTIFICATIONS_TTL_SEC,
+      () => this.computeNotifications(user)
+    );
+
+    if (dismissedIds.length === 0) {
+      return allNotifications;
+    }
+
+    const dismissedSet = new Set(dismissedIds);
+    return allNotifications.filter((n) => !dismissedSet.has(n.id));
+  }
+
+  private static async computeNotifications(
+    user: DashboardUserContext
+  ): Promise<SystemNotification[]> {
     const notificationsMap = new Map<string, SystemNotification>();
     const addNotif = (notif: SystemNotification) => {
-      if (!dismissedIds.includes(notif.id) && !notificationsMap.has(notif.id)) {
+      if (!notificationsMap.has(notif.id)) {
         notificationsMap.set(notif.id, notif);
       }
     };
@@ -417,6 +448,13 @@ export class DashboardService {
   }
 
   static async getDashboardMetrics(user: DashboardUserContext) {
+    const cacheKey = buildDashboardUserKey('metrics', user);
+    return CacheService.getOrSet(cacheKey, DASHBOARD_METRICS_TTL_SEC, () =>
+      this.computeDashboardMetrics(user)
+    );
+  }
+
+  private static async computeDashboardMetrics(user: DashboardUserContext) {
     const roles = user.roles;
     const isExecutive =
       roles.includes('ADMINISTRADOR') || roles.includes('COORDINADOR');

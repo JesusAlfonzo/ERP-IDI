@@ -1,7 +1,10 @@
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import compression from 'compression';
 import swaggerUi from 'swagger-ui-express';
 import { swaggerSpec, swaggerUiOptions } from './config/swagger.js';
+import { httpLogger } from './config/logger.js';
 import { errorHandler } from './middlewares/error.middleware.js';
 
 import healthRoutes from './routes/health.routes.js';
@@ -31,10 +34,36 @@ import fridgeAuditRoutes from './routes/fridge-audit.routes.js';
 
 const app: express.Application = express();
 
+// Seguridad de cabeceras HTTP
+app.use(
+  helmet({
+    crossOriginResourcePolicy: false,
+    contentSecurityPolicy: false,
+  })
+);
+
+// Compresión Gzip/Deflate de respuestas HTTP
+app.use(compression());
+
+// Logging estructurado de peticiones HTTP con X-Request-Id
+app.use(httpLogger);
+
 // Configuración de CORS
+const allowedOrigins = Array.from(
+  new Set([
+    'http://localhost:3000',
+    'http://localhost:3001',
+    ...(process.env.CORS_ORIGIN
+      ? process.env.CORS_ORIGIN.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []),
+  ])
+);
+
 app.use(
   cors({
-    origin: ['http://localhost:3000', 'http://localhost:3001'],
+    origin: allowedOrigins,
     credentials: true,
   })
 );

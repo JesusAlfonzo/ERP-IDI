@@ -1,4 +1,7 @@
 import { prisma } from '../config/prisma.js';
+import { CacheService } from './cache.service.js';
+
+const DEPT_TTL_SECONDS = 300;
 
 export interface CreateDepartmentDTO {
   code: string;
@@ -16,28 +19,38 @@ export interface UpdateDepartmentDTO {
 
 export class DepartmentService {
   static async listDepartments(filter?: { activeOnly?: boolean; search?: string }) {
-    return prisma.department.findMany({
-      where: {
-        ...(filter?.activeOnly ? { isActive: true } : {}),
-        ...(filter?.search
-          ? {
-              OR: [
-                { name: { contains: filter.search.trim(), mode: 'insensitive' } },
-                { code: { contains: filter.search.trim(), mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { name: 'asc' },
-      include: {
-        _count: {
-          select: {
-            requests: true,
-            purchaseRequisitions: true,
+    const fetcher = () =>
+      prisma.department.findMany({
+        where: {
+          ...(filter?.activeOnly ? { isActive: true } : {}),
+          ...(filter?.search
+            ? {
+                OR: [
+                  { name: { contains: filter.search.trim(), mode: 'insensitive' } },
+                  { code: { contains: filter.search.trim(), mode: 'insensitive' } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { name: 'asc' },
+        include: {
+          _count: {
+            select: {
+              requests: true,
+              purchaseRequisitions: true,
+            },
           },
         },
-      },
-    });
+      });
+
+    if (filter?.search) {
+      return fetcher();
+    }
+
+    const cacheKey = filter?.activeOnly
+      ? 'catalog:departments:active'
+      : 'catalog:departments:all';
+    return CacheService.getOrSet(cacheKey, DEPT_TTL_SECONDS, fetcher);
   }
 
   static async getDepartmentById(id: number) {
@@ -66,7 +79,7 @@ export class DepartmentService {
     const code = data.code.trim().toUpperCase();
     const name = data.name.trim();
 
-    return prisma.department.create({
+    const created = await prisma.department.create({
       data: {
         code,
         name,
@@ -82,12 +95,17 @@ export class DepartmentService {
         },
       },
     });
+    await CacheService.del(
+      'catalog:departments:active',
+      'catalog:departments:all'
+    );
+    return created;
   }
 
   static async updateDepartment(id: number, data: UpdateDepartmentDTO) {
     await this.getDepartmentById(id);
 
-    return prisma.department.update({
+    const updated = await prisma.department.update({
       where: { id },
       data: {
         ...(data.code !== undefined ? { code: data.code.trim().toUpperCase() } : {}),
@@ -106,6 +124,11 @@ export class DepartmentService {
         },
       },
     });
+    await CacheService.del(
+      'catalog:departments:active',
+      'catalog:departments:all'
+    );
+    return updated;
   }
 
   static async deleteDepartment(id: number) {
@@ -122,8 +145,13 @@ export class DepartmentService {
       throw error;
     }
 
-    return prisma.department.delete({
+    const deleted = await prisma.department.delete({
       where: { id },
     });
+    await CacheService.del(
+      'catalog:departments:active',
+      'catalog:departments:all'
+    );
+    return deleted;
   }
 }

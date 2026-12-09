@@ -1,7 +1,10 @@
+import crypto from 'node:crypto';
 import bcrypt from 'bcrypt';
 import jwt, { type SignOptions } from 'jsonwebtoken';
 import { prisma } from '../config/prisma.js';
 import type { AuthUserPayload } from '../types/express.js';
+import { TokenRevocationService } from './token-revocation.service.js';
+import { RealtimeService } from './realtime.service.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'jwt_default_secret_key';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '365d';
@@ -18,6 +21,15 @@ export class AuthService {
     }
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await prisma.user.update({ where: { id: userId }, data: { passwordHash } });
+    await TokenRevocationService.revokeAllUserTokens(userId);
+    RealtimeService.forceLogoutUser(
+      userId,
+      'Tu contraseña fue actualizada. Inicia sesión nuevamente.'
+    );
+  }
+
+  static async logout(token: string, decoded?: AuthUserPayload) {
+    await TokenRevocationService.revokeToken(token, decoded);
   }
 
   static async login(identifier: string, pass: string) {
@@ -55,11 +67,12 @@ export class AuthService {
       email: user.email,
       department: user.department,
       roles,
+      jti: crypto.randomUUID(),
     };
 
     const token = jwt.sign(payload, JWT_SECRET, {
       expiresIn: JWT_EXPIRES_IN,
-    } as jwt.SignOptions);
+    } as SignOptions);
 
     return {
       token,

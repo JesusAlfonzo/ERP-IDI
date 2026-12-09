@@ -97,3 +97,28 @@ export const changePassword = async (
     next(error);
   }
 };
+
+export const logout = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    if (!req.rawToken || !req.user) {
+      res.status(401).json({
+        status: 'UNAUTHORIZED',
+        message: 'No autenticado',
+      });
+      return;
+    }
+
+    await AuthService.logout(req.rawToken, req.user);
+
+    res.status(200).json({
+      status: 'SUCCESS',
+      message: 'Sesión cerrada exitosamente',
+    });
+  } catch (error) {
+    next(error);
+  }
+};

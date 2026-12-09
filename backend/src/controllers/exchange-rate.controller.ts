@@ -1,5 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/prisma.js';
+import { CacheService } from '../services/cache.service.js';
+import { CURRENCY_CACHE_KEYS } from '../services/currency.service.js';
+import { RealtimeService } from '../services/realtime.service.js';
 
 /**
  * GET /api/exchange-rates/current
@@ -16,50 +19,58 @@ export const getCurrentExchangeRates = async (
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
 
-    const currencies = await prisma.currency.findMany({
-      include: {
-        exchanges: {
-          orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
-          take: 1,
-        },
-      },
-    });
+    const data = await CacheService.getOrSet(
+      CURRENCY_CACHE_KEYS.currentRates,
+      120,
+      async () => {
+        const currencies = await prisma.currency.findMany({
+          include: {
+            exchanges: {
+              orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
+              take: 1,
+            },
+          },
+        });
 
-    const ves = currencies.find((c) => c.code === 'VES' || c.code === 'VED');
-    const eur = currencies.find((c) => c.code === 'EUR');
+        const ves = currencies.find((c) => c.code === 'VES' || c.code === 'VED');
+        const eur = currencies.find((c) => c.code === 'EUR');
 
-    const usdRate = ves?.exchanges[0]?.rate ? Number(ves.exchanges[0].rate) : 75.0;
-    const eurRate = eur?.exchanges[0]?.rate ? Number(eur.exchanges[0].rate) : 81.5;
+        const usdRate = ves?.exchanges[0]?.rate ? Number(ves.exchanges[0].rate) : 75.0;
+        const eurRate = eur?.exchanges[0]?.rate ? Number(eur.exchanges[0].rate) : 81.5;
 
-    const latestExchange = [ves?.exchanges[0], eur?.exchanges[0]]
-      .filter((ex): ex is NonNullable<typeof ex> => !!ex)
-      .sort((a, b) => b.effectiveDate.getTime() - a.effectiveDate.getTime())[0];
+        const latestExchange = [ves?.exchanges[0], eur?.exchanges[0]]
+          .filter((ex): ex is NonNullable<typeof ex> => !!ex)
+          .sort((a, b) => b.effectiveDate.getTime() - a.effectiveDate.getTime())[0];
 
-    const effectiveDateObj = latestExchange?.effectiveDate ?? new Date();
-    const effectiveDate = effectiveDateObj.toISOString().split('T')[0];
-    const lastUpdated = effectiveDateObj.toISOString();
+        const effectiveDateObj = latestExchange?.effectiveDate ?? new Date();
+        const effectiveDate = effectiveDateObj.toISOString().split('T')[0];
+        const lastUpdated = effectiveDateObj.toISOString();
 
-    res.status(200).json({
-      status: 'SUCCESS',
-      data: {
-        rate: usdRate,
-        usdRate,
-        bcvRate: usdRate,
-        eurRate,
-        USD: usdRate,
-        EUR: eurRate,
-        VED: 1.0,
-        VES: usdRate,
-        date: effectiveDate,
-        effectiveDate,
-        lastUpdated,
-        rates: {
+        return {
+          rate: usdRate,
+          usdRate,
+          bcvRate: usdRate,
+          eurRate,
           USD: usdRate,
           EUR: eurRate,
           VED: 1.0,
           VES: usdRate,
-        },
-      },
+          date: effectiveDate,
+          effectiveDate,
+          lastUpdated,
+          rates: {
+            USD: usdRate,
+            EUR: eurRate,
+            VED: 1.0,
+            VES: usdRate,
+          },
+        };
+      }
+    );
+
+    res.status(200).json({
+      status: 'SUCCESS',
+      data,
     });
   } catch (error) {
     next(error);
@@ -297,6 +308,12 @@ export const updateExchangeRates = async (
       });
     }
 
+    // Invalidar caché de tasas de cambio
+    await CacheService.del(
+      CURRENCY_CACHE_KEYS.latestRates,
+      CURRENCY_CACHE_KEYS.currentRates
+    );
+
     // 4. Cabeceras anti-caché
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.set('Pragma', 'no-cache');
@@ -322,8 +339,15 @@ export const updateExchangeRates = async (
       ? Number(refreshedEur.exchanges[0].rate)
       : 81.5;
 
-    const effDateStr = effectiveDateObj.toISOString().split('T')[0];
+    const effDateStr = effectiveDateObj.toISOString().split('T')[0]!;
     const lastUpdStr = effectiveDateObj.toISOString();
+
+    RealtimeService.notifyExchangeRateUpdated({
+      usdRate: finalUsdRate,
+      eurRate: finalEurRate,
+      effectiveDate: effDateStr,
+      updatedAt: new Date().toISOString(),
+    });
 
     res.status(200).json({
       status: 'SUCCESS',

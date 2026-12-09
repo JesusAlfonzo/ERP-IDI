@@ -1,4 +1,6 @@
 import { prisma } from '../config/prisma.js';
+import { DashboardService } from './dashboard.service.js';
+import { RealtimeService } from './realtime.service.js';
 import { PurchaseRequisitionStatus, Prisma } from '@prisma/client';
 import { OrderService } from './order.service.js';
 
@@ -303,6 +305,17 @@ export class PurchaseRequisitionService {
           },
         },
       });
+    }).then((created) => {
+      if (created) {
+        void DashboardService.invalidateCache();
+        RealtimeService.notifyRoles(['ADMINISTRADOR', 'COORDINADOR', 'COMPRAS'], {
+          type: 'INFO',
+          title: `Nueva Preorden #${created.requisitionNumber}`,
+          message: `Requerimiento registrado por ${created.createdBy?.fullName || 'usuario'}.`,
+          link: `/purchasing/requisitions/${created.id}`,
+        });
+      }
+      return created;
     });
   }
 
@@ -315,7 +328,7 @@ export class PurchaseRequisitionService {
       throw new Error('Preorden no encontrada');
     }
 
-    return prisma.purchaseRequisition.update({
+    const updated = await prisma.purchaseRequisition.update({
       where: { id },
       data: { status },
       include: {
@@ -323,6 +336,16 @@ export class PurchaseRequisitionService {
         orders: true,
       },
     });
+
+    void DashboardService.invalidateCache();
+    RealtimeService.notifyUser(updated.createdById, {
+      type: status === PurchaseRequisitionStatus.CANCELADA ? 'ALERT' : 'INFO',
+      title: `Preorden #${updated.requisitionNumber} · ${status}`,
+      message: `El estado de tu preorden fue actualizado a ${status}.`,
+      link: `/purchasing/requisitions/${updated.id}`,
+    });
+
+    return updated;
   }
 
   static async convertToOrder(
@@ -368,6 +391,14 @@ export class PurchaseRequisitionService {
     await prisma.purchaseRequisition.update({
       where: { id },
       data: { status: PurchaseRequisitionStatus.ADJUDICADA },
+    });
+
+    void DashboardService.invalidateCache();
+    RealtimeService.notifyUser(requisition.createdById, {
+      type: 'SUCCESS',
+      title: `Preorden #${requisition.requisitionNumber} Adjudicada`,
+      message: 'Tu requerimiento fue convertido en orden de compra.',
+      link: `/purchasing/requisitions/${requisition.id}`,
     });
 
     return order;

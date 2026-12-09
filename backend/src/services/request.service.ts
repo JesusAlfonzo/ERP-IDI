@@ -1,4 +1,6 @@
 import { prisma } from '../config/prisma.js';
+import { DashboardService } from './dashboard.service.js';
+import { RealtimeService } from './realtime.service.js';
 import {
   RequestStatus,
   RequestPriority,
@@ -409,6 +411,17 @@ export class RequestService {
       },
     });
 
+    void DashboardService.invalidateCache();
+    RealtimeService.notifyRoles(
+      ['ADMINISTRADOR', 'COORDINADOR', 'ALMACENISTA'],
+      {
+        type: 'INFO',
+        title: `Nueva Solicitud #${created.requestNumber}`,
+        message: `${created.user.fullName} registró una solicitud de insumos.`,
+        link: `/requests/${created.id}`,
+      }
+    );
+
     return {
       ...created,
       applicant: created.user,
@@ -534,6 +547,16 @@ export class RequestService {
         applicant: updated.user,
         items: updated.items.map(formatRequestItem),
       };
+    }).then((approved) => {
+      void DashboardService.invalidateCache();
+      RealtimeService.notifyUser(approved.userId, {
+        type: 'SUCCESS',
+        title: `Solicitud #${approved.requestNumber} Aprobada`,
+        message:
+          'Tu solicitud fue autorizada y está lista para despacho en almacén.',
+        link: `/requests/${approved.id}`,
+      });
+      return approved;
     });
   }
 
@@ -615,6 +638,16 @@ export class RequestService {
         applicant: updated.user,
         items: updated.items.map(formatRequestItem),
       };
+    }).then((approved) => {
+      void DashboardService.invalidateCache();
+      RealtimeService.notifyUser(approved.userId, {
+        type: 'SUCCESS',
+        title: `Solicitud #${approved.requestNumber} Aprobada`,
+        message:
+          'Tu solicitud fue autorizada y está lista para despacho en almacén.',
+        link: `/requests/${approved.id}`,
+      });
+      return approved;
     });
   }
 
@@ -661,6 +694,15 @@ export class RequestService {
           select: { id: true, fullName: true, username: true },
         },
       },
+    });
+
+    void DashboardService.invalidateCache();
+    RealtimeService.notifyUser(updated.userId, {
+      type: 'ALERT',
+      title: `Solicitud #${updated.requestNumber} Rechazada`,
+      message:
+        updated.notes || 'La solicitud no fue aprobada por almacén o dirección.',
+      link: `/requests/${updated.id}`,
     });
 
     return {
@@ -880,6 +922,20 @@ export class RequestService {
         applicant: updated.user,
         items: updated.items.map(formatRequestItem),
       };
+    }).then((dispatched) => {
+      void DashboardService.invalidateCache();
+      const isComplete = dispatched.status === RequestStatus.COMPLETADA;
+      RealtimeService.notifyUser(dispatched.userId, {
+        type: isComplete ? 'SUCCESS' : 'INFO',
+        title: isComplete
+          ? `Solicitud #${dispatched.requestNumber} Entregada`
+          : `Despacho Parcial · #${dispatched.requestNumber}`,
+        message: isComplete
+          ? 'Los insumos solicitados ya fueron despachados.'
+          : 'Se realizó una entrega parcial de los insumos solicitados.',
+        link: `/requests/${dispatched.id}`,
+      });
+      return dispatched;
     });
   }
 }

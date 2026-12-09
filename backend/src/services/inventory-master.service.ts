@@ -1,15 +1,30 @@
 import { prisma } from '../config/prisma.js';
 import type { LocationType } from '@prisma/client';
+import { CacheService } from './cache.service.js';
+
+const MASTER_TTL_SECONDS = 300;
+const MASTER_CACHE_KEYS = {
+  categories: 'catalog:categories',
+  brands: 'catalog:brands',
+  units: 'catalog:units',
+  locationsWithFridges: 'catalog:locations:with-fridges',
+  locationsMasters: 'catalog:locations:masters',
+} as const;
 
 export class InventoryMasterService {
   // ==================== CATEGORÍAS ====================
   static async listCategories() {
-    return prisma.category.findMany({
-      orderBy: { name: 'asc' },
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
+    return CacheService.getOrSet(
+      MASTER_CACHE_KEYS.categories,
+      MASTER_TTL_SECONDS,
+      () =>
+        prisma.category.findMany({
+          orderBy: { name: 'asc' },
+          include: {
+            _count: { select: { products: true } },
+          },
+        })
+    );
   }
 
   static async createCategory(data: {
@@ -17,7 +32,7 @@ export class InventoryMasterService {
     description?: string;
     code?: string;
   }) {
-    return prisma.category.create({
+    const created = await prisma.category.create({
       data: {
         name: data.name.trim(),
         description: data.description?.trim() || null,
@@ -27,13 +42,15 @@ export class InventoryMasterService {
         _count: { select: { products: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.categories);
+    return created;
   }
 
   static async updateCategory(
     id: number,
     data: { name?: string; description?: string; code?: string }
   ) {
-    return prisma.category.update({
+    const updated = await prisma.category.update({
       where: { id },
       data: {
         ...(data.name !== undefined ? { name: data.name.trim() } : {}),
@@ -48,6 +65,8 @@ export class InventoryMasterService {
         _count: { select: { products: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.categories);
+    return updated;
   }
 
   static async deleteCategory(id: number) {
@@ -61,23 +80,30 @@ export class InventoryMasterService {
       error.statusCode = 400;
       throw error;
     }
-    return prisma.category.delete({
+    const deleted = await prisma.category.delete({
       where: { id },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.categories);
+    return deleted;
   }
 
   // ==================== MARCAS ====================
   static async listBrands() {
-    return prisma.brand.findMany({
-      orderBy: { name: 'asc' },
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
+    return CacheService.getOrSet(
+      MASTER_CACHE_KEYS.brands,
+      MASTER_TTL_SECONDS,
+      () =>
+        prisma.brand.findMany({
+          orderBy: { name: 'asc' },
+          include: {
+            _count: { select: { products: true } },
+          },
+        })
+    );
   }
 
   static async createBrand(data: { name: string; description?: string }) {
-    return prisma.brand.create({
+    const created = await prisma.brand.create({
       data: {
         name: data.name.trim(),
         description: data.description?.trim() || null,
@@ -86,13 +112,15 @@ export class InventoryMasterService {
         _count: { select: { products: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.brands);
+    return created;
   }
 
   static async updateBrand(
     id: number,
     data: { name?: string; description?: string }
   ) {
-    return prisma.brand.update({
+    const updated = await prisma.brand.update({
       where: { id },
       data: {
         ...(data.name !== undefined ? { name: data.name.trim() } : {}),
@@ -104,6 +132,8 @@ export class InventoryMasterService {
         _count: { select: { products: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.brands);
+    return updated;
   }
 
   static async deleteBrand(id: number) {
@@ -117,23 +147,30 @@ export class InventoryMasterService {
       error.statusCode = 400;
       throw error;
     }
-    return prisma.brand.delete({
+    const deleted = await prisma.brand.delete({
       where: { id },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.brands);
+    return deleted;
   }
 
   // ==================== UNIDADES ====================
   static async listUnits() {
-    return prisma.unit.findMany({
-      orderBy: { name: 'asc' },
-      include: {
-        _count: { select: { baseProducts: true, purchProducts: true } },
-      },
-    });
+    return CacheService.getOrSet(
+      MASTER_CACHE_KEYS.units,
+      MASTER_TTL_SECONDS,
+      () =>
+        prisma.unit.findMany({
+          orderBy: { name: 'asc' },
+          include: {
+            _count: { select: { baseProducts: true, purchProducts: true } },
+          },
+        })
+    );
   }
 
   static async createUnit(data: { name: string; abbreviation: string }) {
-    return prisma.unit.create({
+    const created = await prisma.unit.create({
       data: {
         name: data.name.trim(),
         abbreviation: data.abbreviation.trim(),
@@ -142,13 +179,15 @@ export class InventoryMasterService {
         _count: { select: { baseProducts: true, purchProducts: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.units);
+    return created;
   }
 
   static async updateUnit(
     id: number,
     data: { name?: string; abbreviation?: string }
   ) {
-    return prisma.unit.update({
+    const updated = await prisma.unit.update({
       where: { id },
       data: {
         ...(data.name !== undefined ? { name: data.name.trim() } : {}),
@@ -160,6 +199,8 @@ export class InventoryMasterService {
         _count: { select: { baseProducts: true, purchProducts: true } },
       },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.units);
+    return updated;
   }
 
   static async deleteUnit(id: number) {
@@ -185,19 +226,26 @@ export class InventoryMasterService {
       error.statusCode = 400;
       throw error;
     }
-    return prisma.unit.delete({
+    const deleted = await prisma.unit.delete({
       where: { id },
     });
+    await CacheService.del(MASTER_CACHE_KEYS.units);
+    return deleted;
   }
 
   // ==================== UBICACIONES ====================
   static async listLocations() {
-    return prisma.location.findMany({
-      orderBy: { name: 'asc' },
-      include: {
-        _count: { select: { stockBatches: true, fridges: true } },
-      },
-    });
+    return CacheService.getOrSet(
+      MASTER_CACHE_KEYS.locationsMasters,
+      MASTER_TTL_SECONDS,
+      () =>
+        prisma.location.findMany({
+          orderBy: { name: 'asc' },
+          include: {
+            _count: { select: { stockBatches: true, fridges: true } },
+          },
+        })
+    );
   }
 
   static async createLocation(data: {
@@ -205,7 +253,7 @@ export class InventoryMasterService {
     type: LocationType;
     description?: string;
   }) {
-    return prisma.location.create({
+    const created = await prisma.location.create({
       data: {
         name: data.name.trim(),
         type: data.type,
@@ -215,13 +263,18 @@ export class InventoryMasterService {
         _count: { select: { stockBatches: true, fridges: true } },
       },
     });
+    await CacheService.del(
+      MASTER_CACHE_KEYS.locationsWithFridges,
+      MASTER_CACHE_KEYS.locationsMasters
+    );
+    return created;
   }
 
   static async updateLocation(
     id: number,
     data: { name?: string; type?: LocationType; description?: string }
   ) {
-    return prisma.location.update({
+    const updated = await prisma.location.update({
       where: { id },
       data: {
         ...(data.name !== undefined ? { name: data.name.trim() } : {}),
@@ -234,6 +287,11 @@ export class InventoryMasterService {
         _count: { select: { stockBatches: true, fridges: true } },
       },
     });
+    await CacheService.del(
+      MASTER_CACHE_KEYS.locationsWithFridges,
+      MASTER_CACHE_KEYS.locationsMasters
+    );
+    return updated;
   }
 
   static async deleteLocation(id: number) {
@@ -269,9 +327,14 @@ export class InventoryMasterService {
       error.statusCode = 400;
       throw error;
     }
-    return prisma.location.delete({
+    const deleted = await prisma.location.delete({
       where: { id },
     });
+    await CacheService.del(
+      MASTER_CACHE_KEYS.locationsWithFridges,
+      MASTER_CACHE_KEYS.locationsMasters
+    );
+    return deleted;
   }
 
   // ==================== MÉTODOS DE PAGO ====================

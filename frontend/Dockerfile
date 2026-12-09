@@ -11,17 +11,20 @@ RUN npm install -g pnpm@11.25.0
 
 WORKDIR /app
 
-# Copiar manifiestos y configuración del monorepo
+# 1. Copiar manifiestos primero para aprovechar caché de capas de Docker
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY frontend ./frontend
+COPY frontend/package.json ./frontend/package.json
 
-# Instalar dependencias del frontend usando el workspace
+# 2. Instalar dependencias del frontend usando el workspace
 RUN pnpm install --filter frontend... --frozen-lockfile
+
+# 3. Copiar código fuente del frontend
+COPY frontend ./frontend
 
 WORKDIR /app/frontend
 
 # Argumentos de compilación para Next.js (baking de variables públicas)
-ARG NEXT_PUBLIC_API_URL=http://localhost:3001/api
+ARG NEXT_PUBLIC_API_URL=/api
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
 ENV NODE_ENV=production

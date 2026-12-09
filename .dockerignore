@@ -8,6 +8,16 @@
 # Pruebas y cobertura
 **/coverage
 **/.turbo
+backend/tests
+
+# Documentación, herramientas auxiliares y configuración de agentes
+docs
+*.html
+README.md
+tools
+nginx
+**/.agents
+**/.devin
 
 # Variables de entorno y secretos locales
 **/.env

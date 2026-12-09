@@ -1,4 +1,5 @@
 import { apiClient } from "@/lib/api-client";
+import { disconnectSocket } from "@/lib/socket";
 import type { ApiResponse } from "@/types/api";
 import type {
   AuthUser,
@@ -82,6 +83,13 @@ export const AuthService = {
   },
 
   logout(): void {
+    const token =
+      typeof window !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
+    if (token) {
+      // Revocación best-effort del JWT en Redis antes de limpiar la sesión local
+      void apiClient.post("/auth/logout").catch(() => {});
+    }
+    disconnectSocket();
     this.removeAuthCookie();
     if (typeof window !== "undefined") {
       localStorage.removeItem(TOKEN_KEY);

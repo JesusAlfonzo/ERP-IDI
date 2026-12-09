@@ -7,6 +7,7 @@ import type { AuthUser } from "@/types/auth";
 import { Sidebar } from "./sidebar";
 import { Navbar } from "./navbar";
 import { RoleGuard } from "@/components/auth/role-guard";
+import { RealtimeProvider } from "@/components/realtime/realtime-provider";
 import { RefreshCw } from "lucide-react";
 
 const SIDEBAR_STORAGE_KEY = "idi_sidebar_collapsed";
@@ -87,27 +88,29 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="light flex h-screen overflow-hidden bg-background text-foreground print:bg-white print:text-black print:h-auto print:overflow-visible">
-      <Sidebar
-        user={user}
-        isOpen={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
-        isCollapsed={sidebarCollapsed}
-        onToggleCollapse={handleToggleSidebarCollapse}
-      />
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden print:overflow-visible">
-        <div className="no-print print:hidden shrink-0">
-          <Navbar
-            user={user}
-            onOpenSidebar={() => setSidebarOpen(true)}
-            isSidebarCollapsed={sidebarCollapsed}
-            onToggleSidebarCollapse={handleToggleSidebarCollapse}
-          />
+    <RealtimeProvider user={user}>
+      <div className="light flex h-screen overflow-hidden bg-background text-foreground print:bg-white print:text-black print:h-auto print:overflow-visible">
+        <Sidebar
+          user={user}
+          isOpen={sidebarOpen}
+          onClose={() => setSidebarOpen(false)}
+          isCollapsed={sidebarCollapsed}
+          onToggleCollapse={handleToggleSidebarCollapse}
+        />
+        <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden print:overflow-visible">
+          <div className="no-print print:hidden shrink-0">
+            <Navbar
+              user={user}
+              onOpenSidebar={() => setSidebarOpen(true)}
+              isSidebarCollapsed={sidebarCollapsed}
+              onToggleSidebarCollapse={handleToggleSidebarCollapse}
+            />
+          </div>
+          <main className="flex-1 p-4 lg:p-6 overflow-y-auto print:p-0 print:m-0 print:overflow-visible">
+            <RoleGuard user={user}>{children}</RoleGuard>
+          </main>
         </div>
-        <main className="flex-1 p-4 lg:p-6 overflow-y-auto print:p-0 print:m-0 print:overflow-visible">
-          <RoleGuard user={user}>{children}</RoleGuard>
-        </main>
       </div>
-    </div>
+    </RealtimeProvider>
   );
 }

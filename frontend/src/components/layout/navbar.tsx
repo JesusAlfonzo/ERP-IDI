@@ -18,6 +18,7 @@ import {
   SystemNotification,
 } from "@/services/dashboard.service";
 import { toast } from "@/utils/toast";
+import { useRealtime } from "@/components/realtime/realtime-provider";
 import type { AuthUser } from "@/types/auth";
 import {
   LogOut,
@@ -312,6 +313,7 @@ function formatRelativeTime(isoDate: string): string {
 export function Navbar({ user, onOpenSidebar }: NavbarProps) {
   const router = useRouter();
   const pathname = usePathname() || "/dashboard";
+  const { isConnected: isRealtimeConnected } = useRealtime();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [bellPulse, setBellPulse] = useState(false);
@@ -597,7 +599,8 @@ export function Navbar({ user, onOpenSidebar }: NavbarProps) {
       void loadNotifications(dismissedNotifIds);
     });
 
-    // Polling rápido cada 5 segundos cuando la pestaña está activa
+    // Polling de respaldo: 60s si Socket.IO está conectado, 15s si está desconectado
+    const notifPollMs = isRealtimeConnected ? 60000 : 15000;
     const notifInterval = window.setInterval(() => {
       if (
         isMounted &&
@@ -606,7 +609,7 @@ export function Navbar({ user, onOpenSidebar }: NavbarProps) {
       ) {
         void loadNotifications(dismissedNotifIds);
       }
-    }, 5000);
+    }, notifPollMs);
 
     const ratesInterval = window.setInterval(() => {
       if (isMounted) {
@@ -678,7 +681,13 @@ export function Navbar({ user, onOpenSidebar }: NavbarProps) {
         bc.close();
       }
     };
-  }, [loadCurrencies, loadLiveRates, loadNotifications, dismissedNotifIds]);
+  }, [
+    loadCurrencies,
+    loadLiveRates,
+    loadNotifications,
+    dismissedNotifIds,
+    isRealtimeConnected,
+  ]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {

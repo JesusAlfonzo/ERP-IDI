@@ -616,6 +616,8 @@ model Order {
   stockMovements StockMovement[]
   paymentOrders  PaymentOrder[]
 
+  @@index([status, createdAt])
+  @@index([supplierId])
   @@map("orders")
 }
 
@@ -891,6 +893,8 @@ model PurchaseRequisition {
   items             PurchaseRequisitionItem[]
   orders            Order[]
 
+  @@index([createdById, status, updatedAt])
+  @@index([status, updatedAt])
   @@map("purchase_requisitions")
 }
 
@@ -937,6 +941,8 @@ model StockBatch {
   donationItems      ResearchDonationItem[]
 
   @@index([productId, lotNumber, locationId])
+  @@index([productId, status, expirationDate])
+  @@index([status, expirationDate])
   @@map("stock_batches")
 }
 
@@ -960,6 +966,8 @@ model StockMovement {
   items               StockMovementItem[]
   requests            Request[]
 
+  @@index([createdAt])
+  @@index([type, createdAt])
   @@map("stock_movements")
 }
 
@@ -1074,6 +1082,8 @@ model Request {
   dispatchedMovement StockMovement? @relation(fields: [dispatchedMovementId], references: [id])
   items              RequestItem[]
 
+  @@index([userId, status, updatedAt])
+  @@index([status, updatedAt])
   @@map("requests")
 }
 

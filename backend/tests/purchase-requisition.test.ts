@@ -318,7 +318,9 @@ describe('Integración: Preórdenes de Compra y Soporte Fiscal SENIAT', () => {
   });
 
   it('6. Debe retornar las tasas BCV vigentes en GET /api/exchange-rates/current', async () => {
-    const res = await request(app).get('/api/exchange-rates/current');
+    const res = await request(app)
+      .get('/api/exchange-rates/current')
+      .set('Authorization', `Bearer ${adminToken}`);
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toContain('no-store');
     expect(res.body.status).toBe('SUCCESS');
@@ -358,7 +360,9 @@ describe('Integración: Preórdenes de Compra y Soporte Fiscal SENIAT', () => {
     expect(res.body.data.EUR).toBe(83.4);
 
     // Verificar en GET /current
-    const currentRes = await request(app).get('/api/exchange-rates/current');
+    const currentRes = await request(app)
+      .get('/api/exchange-rates/current')
+      .set('Authorization', `Bearer ${adminToken}`);
     expect(currentRes.status).toBe(200);
     expect(currentRes.body.data.USD).toBe(77.2);
     expect(currentRes.body.data.EUR).toBe(83.4);

@@ -3,10 +3,106 @@ import { prisma } from '../config/prisma.js';
 import { CacheService } from '../services/cache.service.js';
 import { CURRENCY_CACHE_KEYS } from '../services/currency.service.js';
 import { RealtimeService } from '../services/realtime.service.js';
+import {
+  isValidCalendarDate,
+  type UpdateExchangeRatesBody,
+} from '../schemas/exchange-rate.schema.js';
+
+/**
+ * Desplazamiento fijo de Venezuela (America/Caracas, UTC-04:00, sin DST).
+ * Garantiza que entre las 20:00 y 23:59 hora local no salte al día siguiente UTC.
+ */
+const VENEZUELA_OFFSET_MS = -4 * 60 * 60 * 1000;
+
+/**
+ * Retorna la fecha calendario actual (YYYY-MM-DD) en hora local Venezuela (UTC-04:00).
+ */
+export function getTodayLocalDateStr(now: Date = new Date()): string {
+  const local = new Date(now.getTime() + VENEZUELA_OFFSET_MS);
+  return local.toISOString().split('T')[0]!;
+}
+
+/**
+ * Normaliza una fecha calendario YYYY-MM-DD (ya validada) a Date UTC medianoche
+ * para coincidencias exactas con columnas `@db.Date` en PostgreSQL.
+ */
+function parseUtcDateOnly(raw?: string): { dateStr: string; dateObj: Date } {
+  const trimmed = (raw || '').trim();
+  const dateStr =
+    trimmed && isValidCalendarDate(trimmed) ? trimmed : getTodayLocalDateStr();
+  return {
+    dateStr,
+    dateObj: new Date(`${dateStr}T00:00:00.000Z`),
+  };
+}
+
+function createHttpError(
+  message: string,
+  statusCode: number,
+  status: string
+): Error & { statusCode: number; status: string } {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status: string;
+  };
+  err.statusCode = statusCode;
+  err.status = status;
+  return err;
+}
+
+/**
+ * Construye el snapshot vigente de tasas de cambio tomando únicamente tasas
+ * con `effectiveDate <= todayDateObj` (evita que tasas futuras secuestren `/current`).
+ */
+async function buildCurrentRatesSnapshot(todayDateObj: Date) {
+  const currencies = await prisma.currency.findMany({
+    include: {
+      exchanges: {
+        where: { effectiveDate: { lte: todayDateObj } },
+        orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
+        take: 1,
+      },
+    },
+  });
+
+  const ves = currencies.find((c) => c.code === 'VES' || c.code === 'VED');
+  const eur = currencies.find((c) => c.code === 'EUR');
+
+  const usdRate = ves?.exchanges[0]?.rate ? Number(ves.exchanges[0].rate) : 75.0;
+  const eurRate = eur?.exchanges[0]?.rate ? Number(eur.exchanges[0].rate) : 81.5;
+
+  const latestExchange = [ves?.exchanges[0], eur?.exchanges[0]]
+    .filter((ex): ex is NonNullable<typeof ex> => !!ex)
+    .sort((a, b) => b.effectiveDate.getTime() - a.effectiveDate.getTime())[0];
+
+  const effectiveDateObj = latestExchange?.effectiveDate ?? todayDateObj;
+  const effectiveDate = effectiveDateObj.toISOString().split('T')[0]!;
+  const lastUpdated = effectiveDateObj.toISOString();
+
+  return {
+    rate: usdRate,
+    usdRate,
+    bcvRate: usdRate,
+    eurRate,
+    USD: usdRate,
+    EUR: eurRate,
+    VED: 1.0,
+    VES: usdRate,
+    date: effectiveDate,
+    effectiveDate,
+    lastUpdated,
+    rates: {
+      USD: usdRate,
+      EUR: eurRate,
+      VED: 1.0,
+      VES: usdRate,
+    },
+  };
+}
 
 /**
  * GET /api/exchange-rates/current
- * Retorna las tasas oficiales BCV vigentes para USD y EUR respecto al Bolívar (VED/VES).
+ * Retorna las tasas oficiales BCV vigentes (effectiveDate <= hoy -04:00) para USD y EUR.
  * Envía cabeceras anti-caché estrictas para garantizar información en tiempo real.
  */
 export const getCurrentExchangeRates = async (
@@ -19,53 +115,12 @@ export const getCurrentExchangeRates = async (
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
 
+    const { dateObj: todayDateObj } = parseUtcDateOnly();
+
     const data = await CacheService.getOrSet(
       CURRENCY_CACHE_KEYS.currentRates,
       120,
-      async () => {
-        const currencies = await prisma.currency.findMany({
-          include: {
-            exchanges: {
-              orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
-              take: 1,
-            },
-          },
-        });
-
-        const ves = currencies.find((c) => c.code === 'VES' || c.code === 'VED');
-        const eur = currencies.find((c) => c.code === 'EUR');
-
-        const usdRate = ves?.exchanges[0]?.rate ? Number(ves.exchanges[0].rate) : 75.0;
-        const eurRate = eur?.exchanges[0]?.rate ? Number(eur.exchanges[0].rate) : 81.5;
-
-        const latestExchange = [ves?.exchanges[0], eur?.exchanges[0]]
-          .filter((ex): ex is NonNullable<typeof ex> => !!ex)
-          .sort((a, b) => b.effectiveDate.getTime() - a.effectiveDate.getTime())[0];
-
-        const effectiveDateObj = latestExchange?.effectiveDate ?? new Date();
-        const effectiveDate = effectiveDateObj.toISOString().split('T')[0];
-        const lastUpdated = effectiveDateObj.toISOString();
-
-        return {
-          rate: usdRate,
-          usdRate,
-          bcvRate: usdRate,
-          eurRate,
-          USD: usdRate,
-          EUR: eurRate,
-          VED: 1.0,
-          VES: usdRate,
-          date: effectiveDate,
-          effectiveDate,
-          lastUpdated,
-          rates: {
-            USD: usdRate,
-            EUR: eurRate,
-            VED: 1.0,
-            VES: usdRate,
-          },
-        };
-      }
+      () => buildCurrentRatesSnapshot(todayDateObj)
     );
 
     res.status(200).json({
@@ -78,28 +133,10 @@ export const getCurrentExchangeRates = async (
 };
 
 /**
- * Normaliza una fecha YYYY-MM-DD a Date UTC medianoche para coincidencias exactas con @db.Date
- */
-function parseUtcDateOnly(raw?: string): { dateStr: string; dateObj: Date } {
-  const trimmed = (raw || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return {
-      dateStr: trimmed,
-      dateObj: new Date(`${trimmed}T00:00:00.000Z`),
-    };
-  }
-  const now = new Date();
-  const dateStr = now.toISOString().split('T')[0]!;
-  return {
-    dateStr,
-    dateObj: new Date(`${dateStr}T00:00:00.000Z`),
-  };
-}
-
-/**
  * GET /api/exchange-rates/by-date?date=YYYY-MM-DD
- * Retorna las tasas de cambio manuales registradas exactamente para la fecha indicada.
- * Si no hay tasa para esa fecha, devuelve hasUsdRate/hasEurRate = false junto al último valor referencial.
+ * Retorna las tasas manuales registradas exactamente para la fecha indicada.
+ * Si no hay tasa para esa fecha (ej. fin de semana/feriado), devuelve hasUsdRate/hasEurRate = false
+ * junto al último valor referencial vigente hasta esa fecha (effectiveDate <= dateObj).
  */
 export const getExchangeRatesByDate = async (
   req: Request,
@@ -111,20 +148,15 @@ export const getExchangeRatesByDate = async (
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
 
-    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
-    if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'El parámetro date debe tener formato YYYY-MM-DD.',
-      });
-      return;
-    }
+    const rawDate =
+      typeof req.query.date === 'string' ? req.query.date.trim() : '';
 
     const { dateStr, dateObj } = parseUtcDateOnly(rawDate || undefined);
 
     const currencies = await prisma.currency.findMany({
       include: {
         exchanges: {
+          where: { effectiveDate: { lte: dateObj } },
           orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
           take: 1,
         },
@@ -177,7 +209,9 @@ export const getExchangeRatesByDate = async (
         latestFallback: {
           USD: latestUsd,
           EUR: latestEur,
-          effectiveDate: latestDateObj ? latestDateObj.toISOString().split('T')[0] : null,
+          effectiveDate: latestDateObj
+            ? latestDateObj.toISOString().split('T')[0]
+            : null,
         },
       },
     });
@@ -187,14 +221,9 @@ export const getExchangeRatesByDate = async (
 };
 
 /**
- * PUT / POST /api/exchange-rates
- * Actualiza o registra nuevas tasas oficiales en la base de datos (Prisma).
- * Soporta múltiples formatos de payload:
- * - { currencyId, rate }
- * - { code: 'VES' | 'EUR', rate }
- * - { usdRate, eurRate }
- * - { rates: { USD?, EUR?, VES? } } o { rates: [ { currencyId, rate } ] }
- * Retorna siempre HTTP 200 OK con la tasa actualizada.
+ * PUT / POST /api/exchange-rates (y /current)
+ * Actualiza o registra nuevas tasas oficiales de forma atómica (prisma.$transaction),
+ * invalida caché tras el commit y emite broadcast Socket.IO consistente con lo persistido.
  */
 export const updateExchangeRates = async (
   req: Request,
@@ -202,6 +231,15 @@ export const updateExchangeRates = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    const userId = req.user?.id;
+    if (!userId) {
+      res.status(401).json({
+        status: 'UNAUTHORIZED',
+        message: 'Usuario no autenticado',
+      });
+      return;
+    }
+
     const {
       currencyId,
       code,
@@ -210,167 +248,146 @@ export const updateExchangeRates = async (
       eurRate,
       rates,
       effectiveDate,
-    } = req.body;
+    } = req.body as UpdateExchangeRatesBody;
 
-    // 1. Obtener ID del usuario que registra el cambio
-    let userId = req.user?.id;
-    if (!userId) {
-      const adminUser =
-        (await prisma.user.findFirst({
-          where: {
-            userRoles: {
-              some: { role: { name: 'ADMINISTRADOR' } },
-            },
-          },
-        })) || (await prisma.user.findFirst());
-      userId = adminUser?.id ?? 1;
-    }
+    const { dateObj: effectiveDateObj } = parseUtcDateOnly(effectiveDate);
 
-    const { dateObj: effectiveDateObj } = parseUtcDateOnly(
-      typeof effectiveDate === 'string' && effectiveDate.trim()
-        ? effectiveDate.trim().slice(0, 10)
-        : undefined
-    );
-
-    // 2. Normalizar la lista de tasas a registrar
-    const updatesToApply: Array<{ currencyId: number; rate: number }> = [];
-
-    // Cargar todas las monedas registradas
+    // 1. Cargar catálogo de monedas y resolver estrictamente cada objetivo
     const allCurrencies = await prisma.currency.findMany();
-    const ves = allCurrencies.find((c) => c.code === 'VES' || c.code === 'VED');
-    const eur = allCurrencies.find((c) => c.code === 'EUR');
+    const byId = new Map(allCurrencies.map((c) => [c.id, c]));
+    const byCode = new Map(allCurrencies.map((c) => [c.code.toUpperCase(), c]));
+    const ves = byCode.get('VES') ?? byCode.get('VED');
+    const eur = byCode.get('EUR');
 
-    if (currencyId && rate !== undefined && rate !== null) {
-      updatesToApply.push({ currencyId: Number(currencyId), rate: Number(rate) });
-    } else if (code && rate !== undefined && rate !== null) {
-      const target = allCurrencies.find((c) => c.code === code);
-      if (target) {
-        updatesToApply.push({ currencyId: target.id, rate: Number(rate) });
+    const resolveById = (id: number) => {
+      const found = byId.get(id);
+      if (!found) {
+        throw createHttpError(
+          `Moneda con id ${id} no encontrada`,
+          404,
+          'NOT_FOUND'
+        );
       }
+      return found;
+    };
+
+    const resolveByCode = (rawCode: string, allowUsdAlias = false) => {
+      const normalized = rawCode.trim().toUpperCase();
+      const found =
+        byCode.get(normalized) ??
+        (allowUsdAlias && normalized === 'USD' ? ves : undefined);
+      if (!found) {
+        throw createHttpError(
+          `Moneda con código '${normalized}' no encontrada`,
+          404,
+          'NOT_FOUND'
+        );
+      }
+      return found;
+    };
+
+    // Usar Map por currencyId para deduplicar y luego ordenar ascendentemente (orden determinista)
+    const updatesByCurrencyId = new Map<number, number>();
+
+    if (currencyId !== undefined && rate !== undefined) {
+      const target = resolveById(currencyId);
+      updatesByCurrencyId.set(target.id, rate);
+    } else if (code !== undefined && rate !== undefined) {
+      const target = resolveByCode(code, true);
+      updatesByCurrencyId.set(target.id, rate);
     }
 
-    if (usdRate !== undefined && usdRate !== null && ves) {
-      updatesToApply.push({ currencyId: ves.id, rate: Number(usdRate) });
+    if (usdRate !== undefined) {
+      if (!ves) {
+        throw createHttpError(
+          'Moneda base VES/VED no encontrada en el catálogo',
+          404,
+          'NOT_FOUND'
+        );
+      }
+      updatesByCurrencyId.set(ves.id, usdRate);
     }
 
-    if (eurRate !== undefined && eurRate !== null && eur) {
-      updatesToApply.push({ currencyId: eur.id, rate: Number(eurRate) });
+    if (eurRate !== undefined) {
+      if (!eur) {
+        throw createHttpError(
+          'Moneda EUR no encontrada en el catálogo',
+          404,
+          'NOT_FOUND'
+        );
+      }
+      updatesByCurrencyId.set(eur.id, eurRate);
     }
 
     if (Array.isArray(rates)) {
       for (const item of rates) {
-        if (item.currencyId && item.rate !== undefined) {
-          updatesToApply.push({ currencyId: Number(item.currencyId), rate: Number(item.rate) });
-        } else if (item.code && item.rate !== undefined) {
-          const target = allCurrencies.find((c) => c.code === item.code);
-          if (target) {
-            updatesToApply.push({ currencyId: target.id, rate: Number(item.rate) });
-          }
-        }
+        const target =
+          item.currencyId !== undefined
+            ? resolveById(item.currencyId)
+            : resolveByCode(item.code!, true);
+        updatesByCurrencyId.set(target.id, item.rate);
       }
     } else if (rates && typeof rates === 'object') {
       for (const [key, val] of Object.entries(rates)) {
-        if (val !== undefined && val !== null) {
-          const target = allCurrencies.find((c) => c.code === key) ||
-            (key === 'USD' ? ves : null);
-          if (target) {
-            updatesToApply.push({ currencyId: target.id, rate: Number(val) });
-          }
-        }
+        const target = resolveByCode(key, true);
+        updatesByCurrencyId.set(target.id, val);
       }
     }
 
-    if (updatesToApply.length === 0) {
+    const orderedUpdates = Array.from(updatesByCurrencyId.entries())
+      .map(([cId, r]) => ({ currencyId: cId, rate: r }))
+      .sort((a, b) => a.currencyId - b.currencyId);
+
+    if (orderedUpdates.length === 0) {
       res.status(400).json({
         status: 'BAD_REQUEST',
         message:
-          'Debe especificar al menos una tasa de cambio válida a actualizar (currencyId + rate, code + rate, usdRate, o eurRate)',
+          'Debe especificar al menos una tasa de cambio válida a actualizar',
       });
       return;
     }
 
-    // 3. Persistir en la base de datos con Prisma
-    for (const item of updatesToApply) {
-      // Registrar en el historial de intercambios
-      await prisma.currencyExchange.create({
-        data: {
-          currencyId: item.currencyId,
-          rate: item.rate,
-          effectiveDate: effectiveDateObj,
-          createdById: userId,
-        },
-      });
+    // 2. Persistir atómicamente en Prisma dentro de una transacción
+    await prisma.$transaction(async (tx) => {
+      for (const item of orderedUpdates) {
+        await tx.currencyExchange.create({
+          data: {
+            currencyId: item.currencyId,
+            rate: item.rate,
+            effectiveDate: effectiveDateObj,
+            createdById: userId,
+          },
+        });
+      }
+    });
 
-      // Actualizar el modelo Currency
-      await prisma.currency.update({
-        where: { id: item.currencyId },
-        data: {},
-      });
-    }
-
-    // Invalidar caché de tasas de cambio
+    // 3. Invalidar caché únicamente tras el commit exitoso
     await CacheService.del(
       CURRENCY_CACHE_KEYS.latestRates,
       CURRENCY_CACHE_KEYS.currentRates
     );
 
-    // 4. Cabeceras anti-caché
+    // 4. Construir snapshot vigente real (coincidente con GET /current)
+    const { dateObj: todayDateObj } = parseUtcDateOnly();
+    const snapshot = await buildCurrentRatesSnapshot(todayDateObj);
+
+    // 5. Emitir broadcast Socket.IO estrictamente alineado con el estado persistido vigente
+    RealtimeService.notifyExchangeRateUpdated({
+      usdRate: snapshot.usdRate,
+      eurRate: snapshot.eurRate,
+      effectiveDate: snapshot.effectiveDate,
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 6. Cabeceras anti-caché y respuesta HTTP 200 OK
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
 
-    // 5. Cargar y responder con el estado fresco actualizado (HTTP 200 OK)
-    const refreshedCurrencies = await prisma.currency.findMany({
-      include: {
-        exchanges: {
-          orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
-          take: 1,
-        },
-      },
-    });
-
-    const refreshedVes = refreshedCurrencies.find((c) => c.code === 'VES' || c.code === 'VED');
-    const refreshedEur = refreshedCurrencies.find((c) => c.code === 'EUR');
-
-    const finalUsdRate = refreshedVes?.exchanges[0]?.rate
-      ? Number(refreshedVes.exchanges[0].rate)
-      : 75.0;
-    const finalEurRate = refreshedEur?.exchanges[0]?.rate
-      ? Number(refreshedEur.exchanges[0].rate)
-      : 81.5;
-
-    const effDateStr = effectiveDateObj.toISOString().split('T')[0]!;
-    const lastUpdStr = effectiveDateObj.toISOString();
-
-    RealtimeService.notifyExchangeRateUpdated({
-      usdRate: finalUsdRate,
-      eurRate: finalEurRate,
-      effectiveDate: effDateStr,
-      updatedAt: new Date().toISOString(),
-    });
-
     res.status(200).json({
       status: 'SUCCESS',
       message: 'Tasa de cambio actualizada correctamente',
-      data: {
-        rate: finalUsdRate,
-        usdRate: finalUsdRate,
-        bcvRate: finalUsdRate,
-        eurRate: finalEurRate,
-        USD: finalUsdRate,
-        EUR: finalEurRate,
-        VED: 1.0,
-        VES: finalUsdRate,
-        date: effDateStr,
-        effectiveDate: effDateStr,
-        lastUpdated: lastUpdStr,
-        rates: {
-          USD: finalUsdRate,
-          EUR: finalEurRate,
-          VED: 1.0,
-          VES: finalUsdRate,
-        },
-      },
+      data: snapshot,
     });
   } catch (error) {
     next(error);

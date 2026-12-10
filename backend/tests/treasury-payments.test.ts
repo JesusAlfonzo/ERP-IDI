@@ -401,13 +401,15 @@ describe('Integración: Módulo de Pagos y Tesorería Unificada (OC + OS, Multim
   it('Escenario 3: Debe exigir tasa manual registrada para la fecha exacta y convertir correctamente deuda USD pagada en VES', async () => {
     // Verificar endpoint GET /api/exchange-rates/by-date
     const rateCheckOk = await request(app)
-      .get(`/api/exchange-rates/by-date?date=${TEST_RATE_DATE}`);
+      .get(`/api/exchange-rates/by-date?date=${TEST_RATE_DATE}`)
+      .set('Authorization', `Bearer ${adminToken}`);
     expect(rateCheckOk.status).toBe(200);
     expect(rateCheckOk.body.data.hasUsdRate).toBe(true);
     expect(rateCheckOk.body.data.usdRate).toBe(80);
 
     const rateCheckMissing = await request(app)
-      .get(`/api/exchange-rates/by-date?date=${MISSING_RATE_DATE}`);
+      .get(`/api/exchange-rates/by-date?date=${MISSING_RATE_DATE}`)
+      .set('Authorization', `Bearer ${adminToken}`);
     expect(rateCheckMissing.status).toBe(200);
     expect(rateCheckMissing.body.data.hasUsdRate).toBe(false);
 

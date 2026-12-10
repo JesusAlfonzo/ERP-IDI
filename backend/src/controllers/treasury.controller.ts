@@ -1,10 +1,23 @@
 import type { Request, Response, NextFunction } from 'express';
-import { PaymentOrderSourceType } from '@prisma/client';
+import { PaymentOrderSourceType, Prisma } from '@prisma/client';
+import { ZodError } from 'zod';
 import { TreasuryService } from '../services/treasury.service.js';
 import { serializeBigInt } from '../utils/serializer.js';
 
 function handleTreasuryError(err: unknown, res: Response, next: NextFunction) {
+  if (
+    err instanceof ZodError ||
+    err instanceof Prisma.PrismaClientKnownRequestError
+  ) {
+    next(err);
+    return;
+  }
   if (err instanceof Error) {
+    const customStatusCode = (err as Error & { statusCode?: number }).statusCode;
+    if (customStatusCode) {
+      next(err);
+      return;
+    }
     const msg = err.message;
     const isNotFound =
       msg.includes('no encontrada') || msg.includes('no encontrado');

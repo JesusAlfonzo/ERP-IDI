@@ -9,6 +9,21 @@ import {
   TreasuryPaymentStatus,
 } from '@prisma/client';
 import { prisma } from '../config/prisma.js';
+import { isValidCalendarDate } from '../schemas/exchange-rate.schema.js';
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
 
 export interface CreatePaymentOrderDTO {
   sourceType: PaymentOrderSourceType;
@@ -133,14 +148,14 @@ function currencySymbol(code: string): string {
 }
 
 function parseDateOnlyUtc(dateInput: string): { dateStr: string; dateObj: Date } {
-  const clean = (dateInput || '').trim().slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-    throw new Error('La fecha de pago es obligatoria y debe tener formato YYYY-MM-DD.');
+  const clean = (dateInput || '').trim();
+  if (!isValidCalendarDate(clean)) {
+    throw createHttpError(
+      400,
+      'La fecha de pago es obligatoria, debe tener formato YYYY-MM-DD y existir en el calendario.'
+    );
   }
   const dateObj = new Date(`${clean}T00:00:00.000Z`);
-  if (Number.isNaN(dateObj.getTime())) {
-    throw new Error('La fecha de pago indicada no es válida.');
-  }
   return { dateStr: clean, dateObj };
 }
 
@@ -171,6 +186,7 @@ function mapOrderPaymentMethod(method: string, currency: string): PaymentMethod 
 export async function generateNextPaymentOrderNumber(
   tx: Prisma.TransactionClient
 ): Promise<string> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(730002)`;
   const currentYear = new Date().getFullYear();
   const prefix = `OP-${currentYear}-`;
 
@@ -203,6 +219,7 @@ export async function generateNextPaymentOrderNumber(
 }
 
 async function generateNextPaymentNumber(tx: Prisma.TransactionClient): Promise<string> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(730001)`;
   const currentYear = new Date().getFullYear();
   const prefix = `PAG-${currentYear}-`;
   const latest = await tx.treasuryPayment.findFirst({
@@ -468,11 +485,12 @@ async function executeConfirmPaymentTx(
   });
 
   if (!payment) {
-    throw new Error('Registro de pago no encontrado.');
+    throw createHttpError(404, 'Registro de pago no encontrado.', 'NOT_FOUND');
   }
 
   if (payment.status !== TreasuryPaymentStatus.BORRADOR) {
-    throw new Error(
+    throw createHttpError(
+      400,
       `Solo se pueden confirmar pagos en estado BORRADOR. Estado actual: ${payment.status}.`
     );
   }
@@ -482,13 +500,27 @@ async function executeConfirmPaymentTx(
     po.status !== PaymentOrderStatus.APROBADA &&
     po.status !== PaymentOrderStatus.PAGADA_PARCIALMENTE
   ) {
-    throw new Error(
+    throw createHttpError(
+      400,
       `No se puede confirmar un pago contra una Orden de Pago en estado ${po.status}. La Orden de Pago debe estar APROBADA.`
     );
   }
 
   if (payment.lines.length === 0) {
-    throw new Error('El pago debe contener al menos una línea de pago válida.');
+    throw createHttpError(
+      400,
+      'El pago debe contener al menos una línea de pago válida.'
+    );
+  }
+
+  for (let i = 0; i < payment.lines.length; i++) {
+    const line = payment.lines[i]!;
+    if (!line.sourceAccount || !line.sourceAccount.isActive) {
+      throw createHttpError(
+        400,
+        `La cuenta de origen de la línea #${i + 1} no existe o fue desactivada antes de la confirmación.`
+      );
+    }
   }
 
   const totalEquivalent = toDecimal2(
@@ -881,7 +913,7 @@ export class TreasuryService {
       include: PAYMENT_ORDER_INCLUDE,
     });
     if (!po) {
-      throw new Error('Orden de Pago no encontrada.');
+      throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
     }
     return po;
   }
@@ -894,8 +926,11 @@ export class TreasuryService {
     return prisma.$transaction(async (tx) => {
       if (dto.sourceType === PaymentOrderSourceType.PURCHASE_ORDER) {
         if (!dto.purchaseOrderId) {
-          throw new Error('Debe indicar el ID de la Orden de Compra.');
+          throw createHttpError(400, 'Debe indicar el ID de la Orden de Compra.');
         }
+
+        // Bloqueo de fila en la Orden de Compra para evitar creación concurrente duplicada
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${dto.purchaseOrderId} FOR UPDATE`;
 
         const order = await tx.order.findUnique({
           where: { id: dto.purchaseOrderId },
@@ -906,20 +941,31 @@ export class TreasuryService {
         });
 
         if (!order) {
-          throw new Error('Orden de Compra no encontrada.');
+          throw createHttpError(404, 'Orden de Compra no encontrada.', 'NOT_FOUND');
         }
 
         if (
           order.status === OrderStatus.BORRADOR ||
           order.status === OrderStatus.CANCELADA
         ) {
-          throw new Error(
+          throw createHttpError(
+            400,
             `No se puede generar Orden de Pago para una Orden de Compra en estado ${order.status}. Debe estar ENVIADA, PARCIAL o COMPLETADA.`
           );
         }
 
         if (order.paymentStatus === PaymentStatus.PAGADO) {
-          throw new Error('Esta Orden de Compra ya se encuentra totalmente pagada.');
+          throw createHttpError(
+            400,
+            'Esta Orden de Compra ya se encuentra totalmente pagada.'
+          );
+        }
+
+        if (order.paymentStatus === PaymentStatus.EXONERADO) {
+          throw createHttpError(
+            400,
+            'No se puede generar Orden de Pago para una Orden de Compra con estado de pago EXONERADO.'
+          );
         }
 
         const existingActive = await tx.paymentOrder.findFirst({
@@ -937,8 +983,10 @@ export class TreasuryService {
         });
 
         if (existingActive) {
-          throw new Error(
-            `Ya existe una Orden de Pago activa (${existingActive.paymentOrderNumber}) para la Orden de Compra ${order.orderNumber}.`
+          throw createHttpError(
+            409,
+            `Ya existe una Orden de Pago activa (${existingActive.paymentOrderNumber}) para la Orden de Compra ${order.orderNumber}.`,
+            'CONFLICT'
           );
         }
 
@@ -985,8 +1033,11 @@ export class TreasuryService {
 
       // SERVICE_ORDER
       if (!dto.serviceOrderId) {
-        throw new Error('Debe indicar el ID de la Orden de Servicio.');
+        throw createHttpError(400, 'Debe indicar el ID de la Orden de Servicio.');
       }
+
+      // Bloqueo de fila en la Orden de Servicio para evitar creación concurrente duplicada
+      await tx.$queryRaw`SELECT id FROM direct_payments WHERE id = ${dto.serviceOrderId} FOR UPDATE`;
 
       const serviceOrder = await tx.directPayment.findUnique({
         where: { id: dto.serviceOrderId },
@@ -994,11 +1045,12 @@ export class TreasuryService {
       });
 
       if (!serviceOrder) {
-        throw new Error('Orden de Servicio no encontrada.');
+        throw createHttpError(404, 'Orden de Servicio no encontrada.', 'NOT_FOUND');
       }
 
       if (serviceOrder.status !== ServiceOrderStatus.APROBADA) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se puede generar Orden de Pago para Órdenes de Servicio en estado APROBADA. Estado actual: ${serviceOrder.status}.`
         );
       }
@@ -1018,8 +1070,10 @@ export class TreasuryService {
       });
 
       if (existingActive) {
-        throw new Error(
-          `Ya existe una Orden de Pago activa (${existingActive.paymentOrderNumber}) para la Orden de Servicio ${serviceOrder.serviceOrderNumber || `#${serviceOrder.id}`}.`
+        throw createHttpError(
+          409,
+          `Ya existe una Orden de Pago activa (${existingActive.paymentOrderNumber}) para la Orden de Servicio ${serviceOrder.serviceOrderNumber || `#${serviceOrder.id}`}.`,
+          'CONFLICT'
         );
       }
 
@@ -1057,18 +1111,36 @@ export class TreasuryService {
    */
   static async approvePaymentOrder(id: bigint, userId: number, notes?: string) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${id} FOR UPDATE`;
       const existing = await tx.paymentOrder.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de Pago no encontrada.');
+        throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
       }
 
       if (
         existing.status !== PaymentOrderStatus.PENDIENTE_APROBACION &&
         existing.status !== PaymentOrderStatus.BORRADOR
       ) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden aprobar Órdenes de Pago en estado PENDIENTE_APROBACION o BORRADOR. Estado actual: ${existing.status}.`
         );
+      }
+
+      if (
+        existing.sourceType === PaymentOrderSourceType.SERVICE_ORDER &&
+        existing.serviceOrderId
+      ) {
+        const svc = await tx.directPayment.findUnique({
+          where: { id: existing.serviceOrderId },
+          select: { id: true, status: true },
+        });
+        if (!svc || svc.status !== ServiceOrderStatus.APROBADA) {
+          throw createHttpError(
+            400,
+            `No se puede aprobar la Orden de Pago porque la Orden de Servicio asociada no está en estado APROBADA (estado actual: ${svc?.status ?? 'INEXISTENTE'}).`
+          );
+        }
       }
 
       const approver = await tx.user.findUnique({
@@ -1123,13 +1195,15 @@ export class TreasuryService {
     }
 
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${id} FOR UPDATE`;
       const existing = await tx.paymentOrder.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de Pago no encontrada.');
+        throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
       }
 
       if (existing.status !== PaymentOrderStatus.PENDIENTE_APROBACION) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden rechazar Órdenes de Pago en estado PENDIENTE_APROBACION. Estado actual: ${existing.status}.`
         );
       }
@@ -1152,13 +1226,15 @@ export class TreasuryService {
    */
   static async resubmitPaymentOrder(id: bigint) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${id} FOR UPDATE`;
       const existing = await tx.paymentOrder.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de Pago no encontrada.');
+        throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
       }
 
       if (existing.status !== PaymentOrderStatus.RECHAZADA) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden reenviar Órdenes de Pago en estado RECHAZADA. Estado actual: ${existing.status}.`
         );
       }
@@ -1181,19 +1257,21 @@ export class TreasuryService {
    */
   static async cancelPaymentOrder(id: bigint, userId: number, reason?: string) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${id} FOR UPDATE`;
       const existing = await tx.paymentOrder.findUnique({
         where: { id },
         include: { payments: true },
       });
       if (!existing) {
-        throw new Error('Orden de Pago no encontrada.');
+        throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
       }
 
       if (
         existing.status === PaymentOrderStatus.PAGADA ||
         existing.status === PaymentOrderStatus.ANULADA
       ) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `No se puede anular una Orden de Pago en estado ${existing.status}.`
         );
       }
@@ -1201,8 +1279,12 @@ export class TreasuryService {
       const hasConfirmed = existing.payments.some(
         (p) => p.status === TreasuryPaymentStatus.CONFIRMADO
       );
-      if (hasConfirmed || existing.paidAmount.gt(0)) {
-        throw new Error(
+      if (
+        hasConfirmed ||
+        existing.status === PaymentOrderStatus.PAGADA_PARCIALMENTE
+      ) {
+        throw createHttpError(
+          400,
           'No se puede anular una Orden de Pago que ya tiene pagos confirmados aplicados.'
         );
       }
@@ -1214,6 +1296,33 @@ export class TreasuryService {
         },
         data: { status: TreasuryPaymentStatus.ANULADO },
       });
+
+      // Si proviene de una Orden de Servicio ya promovida a ORDEN_PAGO, revertirla a APROBADA
+      if (
+        existing.sourceType === PaymentOrderSourceType.SERVICE_ORDER &&
+        existing.serviceOrderId
+      ) {
+        const svc = await tx.directPayment.findUnique({
+          where: { id: existing.serviceOrderId },
+          select: { id: true, status: true, paymentOrderNumber: true },
+        });
+        if (
+          svc &&
+          svc.status === ServiceOrderStatus.ORDEN_PAGO &&
+          svc.paymentOrderNumber === existing.paymentOrderNumber
+        ) {
+          await tx.directPayment.update({
+            where: { id: svc.id },
+            data: {
+              status: ServiceOrderStatus.APROBADA,
+              paymentOrderNumber: null,
+              paymentOrderIssuedAt: null,
+              paymentOrderIssuedById: null,
+              paymentOrderNotes: null,
+            },
+          });
+        }
+      }
 
       return tx.paymentOrder.update({
         where: { id },
@@ -1245,12 +1354,13 @@ export class TreasuryService {
     const { dateStr, dateObj } = parseDateOnlyUtc(dto.paymentDate);
 
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${paymentOrderId} FOR UPDATE`;
       const po = await tx.paymentOrder.findUnique({
         where: { id: paymentOrderId },
       });
 
       if (!po) {
-        throw new Error('Orden de Pago no encontrada.');
+        throw createHttpError(404, 'Orden de Pago no encontrada.', 'NOT_FOUND');
       }
 
       if (
@@ -1411,6 +1521,18 @@ export class TreasuryService {
    */
   static async confirmTreasuryPayment(paymentId: bigint, userId: number) {
     return prisma.$transaction(async (tx) => {
+      const meta = await tx.treasuryPayment.findUnique({
+        where: { id: paymentId },
+        select: { id: true, paymentOrderId: true },
+      });
+      if (!meta) {
+        throw createHttpError(404, 'Registro de pago no encontrado.', 'NOT_FOUND');
+      }
+
+      // Orden consistente de bloqueo: padre (payment_orders) -> hijo (treasury_payments)
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${meta.paymentOrderId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM treasury_payments WHERE id = ${paymentId} FOR UPDATE`;
+
       const updatedPo = await executeConfirmPaymentTx(tx, paymentId, userId);
       const confirmedPayment = updatedPo?.payments.find((p) => p.id === paymentId);
       return {
@@ -1425,16 +1547,28 @@ export class TreasuryService {
    */
   static async voidTreasuryPayment(paymentId: bigint) {
     return prisma.$transaction(async (tx) => {
+      const meta = await tx.treasuryPayment.findUnique({
+        where: { id: paymentId },
+        select: { id: true, paymentOrderId: true },
+      });
+      if (!meta) {
+        throw createHttpError(404, 'Registro de pago no encontrado.', 'NOT_FOUND');
+      }
+
+      await tx.$queryRaw`SELECT id FROM payment_orders WHERE id = ${meta.paymentOrderId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM treasury_payments WHERE id = ${paymentId} FOR UPDATE`;
+
       const existing = await tx.treasuryPayment.findUnique({
         where: { id: paymentId },
       });
 
       if (!existing) {
-        throw new Error('Registro de pago no encontrado.');
+        throw createHttpError(404, 'Registro de pago no encontrado.', 'NOT_FOUND');
       }
 
       if (existing.status !== TreasuryPaymentStatus.BORRADOR) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden anular pagos en estado BORRADOR. Estado actual: ${existing.status}.`
         );
       }
@@ -1455,6 +1589,14 @@ export class TreasuryService {
    * Consultar movimientos de egreso de una cuenta bancaria / caja maestra
    */
   static async listAccountMovements(bankAccountId: number, limit = 50) {
+    const account = await prisma.bankAccount.findUnique({
+      where: { id: bankAccountId },
+      select: { id: true },
+    });
+    if (!account) {
+      throw createHttpError(404, 'Cuenta bancaria no encontrada.', 'NOT_FOUND');
+    }
+
     return prisma.bankAccountMovement.findMany({
       where: { bankAccountId },
       include: {

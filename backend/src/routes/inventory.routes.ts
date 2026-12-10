@@ -3,11 +3,6 @@ import {
   getInventorySummary,
   getBatches,
   getAlerts,
-  getMovements,
-  getMovementById,
-  createAdjustment,
-  registerDirectWaste,
-  updateBatchStatus,
 } from '../controllers/inventory.controller.js';
 import {
   getCatalogProducts,
@@ -16,36 +11,43 @@ import {
 import { InventoryMasterController } from '../controllers/inventory-master.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import { validateParams, validateQuery } from '../middlewares/validate.middleware.js';
+import {
+  InventorySummaryQuerySchema,
+  InventoryCatalogQuerySchema,
+  InventoryBatchesQuerySchema,
+  InventoryAlertsQuerySchema,
+  InventoryIdParamSchema,
+} from '../schemas/stock-adjustment.schema.js';
 
 const router: Router = Router();
 
 router.use(authenticateJWT);
 
-router.get('/catalog', getCatalogProducts);
-router.get('/catalog/:id', getCatalogProductById);
-router.get('/', getInventorySummary);
-router.get('/batches', getBatches);
-router.get('/alerts', getAlerts);
-router.get('/movements', getMovements);
-router.get('/movements/:id', getMovementById);
-
-// Dictamen de Calidad / Liberación de Cuarentena
-router.patch(
-  '/batches/:id/status',
-  requireRoles(['ADMINISTRADOR', 'ALMACENISTA', 'COORDINADOR', 'COORDINADOR_LABORATORIO']),
-  updateBatchStatus
+router.get(
+  '/catalog',
+  validateQuery(InventoryCatalogQuerySchema),
+  getCatalogProducts
 );
-
-// Endpoints de Ajustes y Mermas
-router.post(
-  '/adjustments',
-  requireRoles(['ADMINISTRADOR', 'ALMACENISTA']),
-  createAdjustment
+router.get(
+  '/catalog/:id',
+  validateParams(InventoryIdParamSchema),
+  getCatalogProductById
 );
-router.post(
-  '/wastes',
-  requireRoles(['ADMINISTRADOR', 'ALMACENISTA']),
-  registerDirectWaste
+router.get(
+  '/',
+  validateQuery(InventorySummaryQuerySchema),
+  getInventorySummary
+);
+router.get(
+  '/batches',
+  validateQuery(InventoryBatchesQuerySchema),
+  getBatches
+);
+router.get(
+  '/alerts',
+  validateQuery(InventoryAlertsQuerySchema),
+  getAlerts
 );
 
 // Maestros de Categorías en Inventario (Solo ADMINISTRADOR para mutaciones)

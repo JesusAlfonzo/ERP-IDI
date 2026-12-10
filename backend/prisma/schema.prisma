@@ -940,7 +940,7 @@ model StockBatch {
   incidents          BatchIncident[]
   donationItems      ResearchDonationItem[]
 
-  @@index([productId, lotNumber, locationId])
+  @@unique([productId, lotNumber, locationId])
   @@index([productId, status, expirationDate])
   @@index([status, expirationDate])
   @@map("stock_batches")

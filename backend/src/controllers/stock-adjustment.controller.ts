@@ -168,12 +168,15 @@ export const updateBatchStatus = async (
 
     const userRoles = req.user?.roles ?? [];
     const isAuthorized =
-      userRoles.includes('ADMINISTRADOR') || userRoles.includes('ALMACENISTA');
+      userRoles.includes('ADMINISTRADOR') ||
+      userRoles.includes('ALMACENISTA') ||
+      userRoles.includes('COORDINADOR') ||
+      userRoles.includes('COORDINADOR_LABORATORIO');
     if (!isAuthorized) {
       res.status(403).json({
         status: 'FORBIDDEN',
         message:
-          'Acceso denegado: Se requieren privilegios de Almacén o Administración.',
+          'Acceso denegado: Se requieren privilegios de Almacén, Coordinación o Administración.',
       });
       return;
     }
@@ -239,7 +242,7 @@ export const listStockMovements = async (
   try {
     const pagination = getPaginationParams(req, 10, 100);
 
-    const { batchId, productId, search, type, types, startDate, endDate } = req.query;
+    const { batchId, productId, orderId, search, type, types, startDate, endDate } = req.query;
 
     const filters: MovementFilterOptions = {};
 
@@ -248,6 +251,9 @@ export const listStockMovements = async (
     }
     if (productId) {
       filters.productId = BigInt(String(productId));
+    }
+    if (orderId) {
+      filters.orderId = BigInt(String(orderId));
     }
     if (typeof search === 'string' && search.trim()) {
       filters.search = search.trim();
@@ -268,10 +274,16 @@ export const listStockMovements = async (
       }
     }
     if (startDate) {
-      filters.startDate = new Date(String(startDate));
+      const startStr = String(startDate).trim();
+      filters.startDate = /^\d{4}-\d{2}-\d{2}$/.test(startStr)
+        ? new Date(`${startStr}T00:00:00.000Z`)
+        : new Date(startStr);
     }
     if (endDate) {
-      filters.endDate = new Date(String(endDate));
+      const endStr = String(endDate).trim();
+      filters.endDate = /^\d{4}-\d{2}-\d{2}$/.test(endStr)
+        ? new Date(`${endStr}T23:59:59.999Z`)
+        : new Date(endStr);
     }
 
     const paginatedMovements =

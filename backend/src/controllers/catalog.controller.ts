@@ -1,7 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { CatalogService } from '../services/catalog.service.js';
 import { serializeBigInt } from '../utils/serializer.js';
-import { LocationType } from '@prisma/client';
 
 function checkAdmin(req: Request, res: Response): boolean {
   const userRoles = req.user?.roles ?? [];
@@ -38,34 +37,9 @@ export const createCategory = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const { name, description, code } = req.body;
-    if (!name) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'El nombre de la categoría es obligatorio',
-      });
-      return;
-    }
-    const category = await CatalogService.createCategory({
-      name,
-      description,
-      code,
-    });
+    const category = await CatalogService.createCategory(req.body);
     res.status(201).json({ status: 'SUCCESS', data: category });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      const target = error.meta?.target;
-      const isCode = Array.isArray(target)
-        ? target.includes('code')
-        : typeof target === 'string' && target.includes('code');
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: isCode
-          ? 'Ya existe una categoría con este código'
-          : 'Ya existe una categoría con este nombre',
-      });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -78,30 +52,10 @@ export const updateCategory = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    const updated = await CatalogService.updateCategory(Number(id), req.body);
+    const id = Number(req.params.id);
+    const updated = await CatalogService.updateCategory(id, req.body);
     res.status(200).json({ status: 'SUCCESS', data: updated });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      const target = error.meta?.target;
-      const isCode = Array.isArray(target)
-        ? target.includes('code')
-        : typeof target === 'string' && target.includes('code');
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: isCode
-          ? 'Ya existe una categoría con este código'
-          : 'Ya existe una categoría con este nombre',
-      });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -114,26 +68,12 @@ export const deleteCategory = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    await CatalogService.deleteCategory(Number(id));
+    const id = Number(req.params.id);
+    await CatalogService.deleteCategory(id);
     res
       .status(200)
       .json({ status: 'SUCCESS', message: 'Categoría eliminada exitosamente' });
-  } catch (error: any) {
-    if (
-      error.statusCode === 400 ||
-      (error.message && error.message.includes('No se puede eliminar'))
-    ) {
-      res.status(400).json({ status: 'BAD_REQUEST', message: error.message });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -161,22 +101,9 @@ export const createBrand = async (
     if (!checkAdmin(req, res)) return;
 
     const { name, description } = req.body;
-    if (!name) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'El nombre de la marca es obligatorio',
-      });
-      return;
-    }
     const brand = await CatalogService.createBrand(name, description);
     res.status(201).json({ status: 'SUCCESS', data: brand });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'Ya existe una marca con este nombre' });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -189,34 +116,10 @@ export const updateBrand = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    const { name, description } = req.body;
-    if (!name) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'El nuevo nombre es requerido',
-      });
-      return;
-    }
-    const brand = await CatalogService.updateBrand(Number(id), {
-      name,
-      description,
-    });
+    const id = Number(req.params.id);
+    const brand = await CatalogService.updateBrand(id, req.body);
     res.status(200).json({ status: 'SUCCESS', data: brand });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'Ya existe una marca con este nombre' });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -229,26 +132,12 @@ export const deleteBrand = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    await CatalogService.deleteBrand(Number(id));
+    const id = Number(req.params.id);
+    await CatalogService.deleteBrand(id);
     res
       .status(200)
       .json({ status: 'SUCCESS', message: 'Marca eliminada exitosamente' });
-  } catch (error: any) {
-    if (
-      error.statusCode === 400 ||
-      (error.message && error.message.includes('No se puede eliminar'))
-    ) {
-      res.status(400).json({ status: 'BAD_REQUEST', message: error.message });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -275,23 +164,9 @@ export const createUnit = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const { name, abbreviation } = req.body;
-    if (!name || !abbreviation) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'Nombre y abreviatura son requeridos',
-      });
-      return;
-    }
-    const unit = await CatalogService.createUnit({ name, abbreviation });
+    const unit = await CatalogService.createUnit(req.body);
     res.status(201).json({ status: 'SUCCESS', data: unit });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'Ya existe una unidad con esta abreviatura' });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -304,23 +179,10 @@ export const updateUnit = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    const updated = await CatalogService.updateUnit(Number(id), req.body);
+    const id = Number(req.params.id);
+    const updated = await CatalogService.updateUnit(id, req.body);
     res.status(200).json({ status: 'SUCCESS', data: updated });
-  } catch (error: any) {
-    if (error.code === 'P2002') {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'Ya existe una unidad con esta abreviatura' });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -333,26 +195,12 @@ export const deleteUnit = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    await CatalogService.deleteUnit(Number(id));
+    const id = Number(req.params.id);
+    await CatalogService.deleteUnit(id);
     res
       .status(200)
       .json({ status: 'SUCCESS', message: 'Unidad de medida eliminada exitosamente' });
-  } catch (error: any) {
-    if (
-      error.statusCode === 400 ||
-      (error.message && error.message.includes('No se puede eliminar'))
-    ) {
-      res.status(400).json({ status: 'BAD_REQUEST', message: error.message });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -381,23 +229,7 @@ export const createLocation = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const { name, type, description } = req.body;
-    if (
-      !name ||
-      !type ||
-      !Object.values(LocationType).includes(type as LocationType)
-    ) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: `Nombre y tipo válido (${Object.values(LocationType).join(', ')}) son requeridos`,
-      });
-      return;
-    }
-    const location = await CatalogService.createLocation({
-      name,
-      type: type as LocationType,
-      description,
-    });
+    const location = await CatalogService.createLocation(req.body);
     res
       .status(201)
       .json({ status: 'SUCCESS', data: serializeBigInt(location) });
@@ -414,15 +246,8 @@ export const updateLocation = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    const updated = await CatalogService.updateLocation(Number(id), req.body);
+    const id = Number(req.params.id);
+    const updated = await CatalogService.updateLocation(id, req.body);
     res.status(200).json({ status: 'SUCCESS', data: serializeBigInt(updated) });
   } catch (error) {
     next(error);
@@ -437,26 +262,12 @@ export const deleteLocation = async (
   try {
     if (!checkAdmin(req, res)) return;
 
-    const rawId = req.params.id;
-    const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-    await CatalogService.deleteLocation(Number(id));
+    const id = Number(req.params.id);
+    await CatalogService.deleteLocation(id);
     res
       .status(200)
       .json({ status: 'SUCCESS', message: 'Ubicación física eliminada exitosamente' });
-  } catch (error: any) {
-    if (
-      error.statusCode === 400 ||
-      (error.message && error.message.includes('No se puede eliminar'))
-    ) {
-      res.status(400).json({ status: 'BAD_REQUEST', message: error.message });
-      return;
-    }
+  } catch (error) {
     next(error);
   }
 };

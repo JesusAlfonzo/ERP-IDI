@@ -144,7 +144,7 @@ describe('Integración: Catálogos, Maestros y Autenticación', () => {
       expect(deleteRes.status).toBe(200);
     });
 
-    it('Debe rechazar con 400 Bad Request la creación de categoría con código o nombre duplicado', async () => {
+    it('Debe rechazar con 409 Conflict la creación de categoría con código o nombre duplicado', async () => {
       // Crear primera categoría
       const res1 = await request(app)
         .post('/api/inventory/masters/categories')
@@ -164,7 +164,7 @@ describe('Integración: Catálogos, Maestros y Autenticación', () => {
           name: 'Categoría Unica B',
           code: 'CAT-UNIQ',
         });
-      expect(resDuplicateCode.status).toBe(400);
+      expect(resDuplicateCode.status).toBe(409);
       expect(resDuplicateCode.body.message).toMatch(/código/i);
 
       // Limpiar categoría creada

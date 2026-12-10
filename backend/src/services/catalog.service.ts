@@ -1,6 +1,7 @@
 import { prisma } from '../config/prisma.js';
 import { LocationType, BatchStatus } from '@prisma/client';
 import { CacheService } from './cache.service.js';
+import { InventoryMasterService } from './inventory-master.service.js';
 
 const CATALOG_TTL_SECONDS = 300;
 const CATALOG_CACHE_KEYS = {
@@ -29,68 +30,21 @@ export class CatalogService {
 
   static async createCategory(data: {
     name: string;
-    description?: string;
-    code?: string;
+    description?: string | null;
+    code?: string | null;
   }) {
-    const created = await prisma.category.create({
-      data: {
-        name: data.name.trim(),
-        description: data.description?.trim() || null,
-        code: data.code?.trim() || null,
-      },
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.categories);
-    return created;
+    return InventoryMasterService.createCategory(data);
   }
 
   static async updateCategory(
     id: number,
-    data: { name?: string; description?: string; code?: string }
+    data: { name?: string; description?: string | null; code?: string | null }
   ) {
-    const updateData: {
-      name?: string;
-      description?: string | null;
-      code?: string | null;
-    } = {};
-
-    if (data.name !== undefined) {
-      updateData.name = data.name.trim();
-    }
-    if (data.description !== undefined) {
-      updateData.description = data.description.trim() || null;
-    }
-    if (data.code !== undefined) {
-      updateData.code = data.code.trim() || null;
-    }
-
-    const updated = await prisma.category.update({
-      where: { id },
-      data: updateData,
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.categories);
-    return updated;
+    return InventoryMasterService.updateCategory(id, data);
   }
 
   static async deleteCategory(id: number) {
-    const productsCount = await prisma.product.count({
-      where: { categoryId: id },
-    });
-    if (productsCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la categoría: tiene ${productsCount} producto(s) asignado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const deleted = await prisma.category.delete({ where: { id } });
-    await CacheService.del(CATALOG_CACHE_KEYS.categories);
-    return deleted;
+    return InventoryMasterService.deleteCategory(id);
   }
 
   // ================= MARCAS =================
@@ -108,51 +62,19 @@ export class CatalogService {
     );
   }
 
-  static async createBrand(name: string, description?: string) {
-    const created = await prisma.brand.create({
-      data: { name: name.trim(), description: description?.trim() || null },
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.brands);
-    return created;
+  static async createBrand(name: string, description?: string | null) {
+    return InventoryMasterService.createBrand({ name, description });
   }
 
   static async updateBrand(
     id: number,
-    data: { name?: string; description?: string }
+    data: { name?: string; description?: string | null }
   ) {
-    const updated = await prisma.brand.update({
-      where: { id },
-      data: {
-        ...(data.name !== undefined ? { name: data.name.trim() } : {}),
-        ...(data.description !== undefined
-          ? { description: data.description.trim() || null }
-          : {}),
-      },
-      include: {
-        _count: { select: { products: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.brands);
-    return updated;
+    return InventoryMasterService.updateBrand(id, data);
   }
 
   static async deleteBrand(id: number) {
-    const productsCount = await prisma.product.count({
-      where: { brandId: id },
-    });
-    if (productsCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la marca: tiene ${productsCount} producto(s) asignado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const deleted = await prisma.brand.delete({ where: { id } });
-    await CacheService.del(CATALOG_CACHE_KEYS.brands);
-    return deleted;
+    return InventoryMasterService.deleteBrand(id);
   }
 
   // ================= UNIDADES DE MEDIDA =================
@@ -171,69 +93,18 @@ export class CatalogService {
   }
 
   static async createUnit(data: { name: string; abbreviation: string }) {
-    const created = await prisma.unit.create({
-      data: {
-        name: data.name.trim(),
-        abbreviation: data.abbreviation.trim(),
-      },
-      include: {
-        _count: { select: { baseProducts: true, purchProducts: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.units);
-    return created;
+    return InventoryMasterService.createUnit(data);
   }
 
   static async updateUnit(
     id: number,
     data: { name?: string; abbreviation?: string }
   ) {
-    const updateData: { name?: string; abbreviation?: string } = {};
-
-    if (data.name !== undefined) {
-      updateData.name = data.name.trim();
-    }
-    if (data.abbreviation !== undefined) {
-      updateData.abbreviation = data.abbreviation.trim();
-    }
-
-    const updated = await prisma.unit.update({
-      where: { id },
-      data: updateData,
-      include: {
-        _count: { select: { baseProducts: true, purchProducts: true } },
-      },
-    });
-    await CacheService.del(CATALOG_CACHE_KEYS.units);
-    return updated;
+    return InventoryMasterService.updateUnit(id, data);
   }
 
   static async deleteUnit(id: number) {
-    const productsCount = await prisma.product.count({
-      where: {
-        OR: [{ baseUnitId: id }, { purchaseUnitId: id }],
-      },
-    });
-    if (productsCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la unidad de medida: tiene ${productsCount} producto(s) asignado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const orderItemsCount = await prisma.orderItem.count({
-      where: { unitId: id },
-    });
-    if (orderItemsCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la unidad de medida: tiene ${orderItemsCount} ítem(s) de orden de compra vinculado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const deleted = await prisma.unit.delete({ where: { id } });
-    await CacheService.del(CATALOG_CACHE_KEYS.units);
-    return deleted;
+    return InventoryMasterService.deleteUnit(id);
   }
 
   // ================= UBICACIONES FÍSICAS =================
@@ -255,98 +126,20 @@ export class CatalogService {
   static async createLocation(data: {
     name: string;
     type: LocationType;
-    description?: string;
+    description?: string | null;
   }) {
-    const created = await prisma.location.create({
-      data: {
-        name: data.name.trim(),
-        type: data.type,
-        description: data.description?.trim() || null,
-      },
-      include: {
-        _count: { select: { stockBatches: true, fridges: true } },
-      },
-    });
-    await CacheService.del(
-      CATALOG_CACHE_KEYS.locationsWithFridges,
-      CATALOG_CACHE_KEYS.locationsMasters
-    );
-    return created;
+    return InventoryMasterService.createLocation(data);
   }
 
   static async updateLocation(
     id: number,
-    data: { name?: string; type?: LocationType; description?: string }
+    data: { name?: string; type?: LocationType; description?: string | null }
   ) {
-    const updateData: {
-      name?: string;
-      type?: LocationType;
-      description?: string | null;
-    } = {};
-
-    if (data.name !== undefined) {
-      updateData.name = data.name.trim();
-    }
-    if (data.type !== undefined) {
-      updateData.type = data.type;
-    }
-    if (data.description !== undefined) {
-      updateData.description = data.description.trim() || null;
-    }
-
-    const updated = await prisma.location.update({
-      where: { id },
-      data: updateData,
-      include: {
-        _count: { select: { stockBatches: true, fridges: true } },
-      },
-    });
-    await CacheService.del(
-      CATALOG_CACHE_KEYS.locationsWithFridges,
-      CATALOG_CACHE_KEYS.locationsMasters
-    );
-    return updated;
+    return InventoryMasterService.updateLocation(id, data);
   }
 
   static async deleteLocation(id: number) {
-    const batchesCount = await prisma.stockBatch.count({
-      where: { locationId: id },
-    });
-    if (batchesCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la ubicación: tiene ${batchesCount} lote(s) de inventario asociado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const fridgesCount = await prisma.fridge.count({
-      where: { locationId: id },
-    });
-    if (fridgesCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la ubicación: tiene ${fridgesCount} equipo(s) de frío vinculado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const movementsCount = await prisma.stockMovement.count({
-      where: {
-        OR: [{ originLocationId: id }, { destinationLocationId: id }],
-      },
-    });
-    if (movementsCount > 0) {
-      const error: any = new Error(
-        `No se puede eliminar la ubicación: tiene ${movementsCount} movimiento(s) histórico(s) registrado(s)`
-      );
-      error.statusCode = 400;
-      throw error;
-    }
-    const deleted = await prisma.location.delete({ where: { id } });
-    await CacheService.del(
-      CATALOG_CACHE_KEYS.locationsWithFridges,
-      CATALOG_CACHE_KEYS.locationsMasters
-    );
-    return deleted;
+    return InventoryMasterService.deleteLocation(id);
   }
 
   // ================= DEPARTAMENTOS ACTIVOS =================

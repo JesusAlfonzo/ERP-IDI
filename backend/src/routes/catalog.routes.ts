@@ -22,6 +22,21 @@ import {
 } from '../controllers/catalog.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import {
+  validateParams,
+  validateRequest,
+} from '../middlewares/validate.middleware.js';
+import {
+  MasterIdParamSchema,
+  CreateMasterCategorySchema,
+  UpdateMasterCategorySchema,
+  CreateMasterBrandSchema,
+  UpdateMasterBrandSchema,
+  CreateMasterUnitSchema,
+  UpdateMasterUnitSchema,
+  CreateMasterLocationSchema,
+  UpdateMasterLocationSchema,
+} from '../schemas/inventory-master.schema.js';
 
 const router: Router = Router();
 
@@ -41,27 +56,115 @@ router.get('/departments', getDepartments);
 const adminOnly = requireRoles(['ADMINISTRADOR']);
 
 // Categorías
-router.post('/categories', adminOnly, createCategory);
-router.patch('/categories/:id', adminOnly, updateCategory);
-router.put('/categories/:id', adminOnly, updateCategory);
-router.delete('/categories/:id', adminOnly, deleteCategory);
+router.post(
+  '/categories',
+  adminOnly,
+  validateRequest(CreateMasterCategorySchema),
+  createCategory
+);
+router.patch(
+  '/categories/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterCategorySchema),
+  updateCategory
+);
+router.put(
+  '/categories/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterCategorySchema),
+  updateCategory
+);
+router.delete(
+  '/categories/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  deleteCategory
+);
 
 // Marcas
-router.post('/brands', adminOnly, createBrand);
-router.patch('/brands/:id', adminOnly, updateBrand);
-router.put('/brands/:id', adminOnly, updateBrand);
-router.delete('/brands/:id', adminOnly, deleteBrand);
+router.post(
+  '/brands',
+  adminOnly,
+  validateRequest(CreateMasterBrandSchema),
+  createBrand
+);
+router.patch(
+  '/brands/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterBrandSchema),
+  updateBrand
+);
+router.put(
+  '/brands/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterBrandSchema),
+  updateBrand
+);
+router.delete(
+  '/brands/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  deleteBrand
+);
 
 // Unidades de Medida
-router.post('/units', adminOnly, createUnit);
-router.patch('/units/:id', adminOnly, updateUnit);
-router.put('/units/:id', adminOnly, updateUnit);
-router.delete('/units/:id', adminOnly, deleteUnit);
+router.post(
+  '/units',
+  adminOnly,
+  validateRequest(CreateMasterUnitSchema),
+  createUnit
+);
+router.patch(
+  '/units/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterUnitSchema),
+  updateUnit
+);
+router.put(
+  '/units/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterUnitSchema),
+  updateUnit
+);
+router.delete(
+  '/units/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  deleteUnit
+);
 
 // Ubicaciones Físicas
-router.post('/locations', adminOnly, createLocation);
-router.patch('/locations/:id', adminOnly, updateLocation);
-router.put('/locations/:id', adminOnly, updateLocation);
-router.delete('/locations/:id', adminOnly, deleteLocation);
+router.post(
+  '/locations',
+  adminOnly,
+  validateRequest(CreateMasterLocationSchema),
+  createLocation
+);
+router.patch(
+  '/locations/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterLocationSchema),
+  updateLocation
+);
+router.put(
+  '/locations/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  validateRequest(UpdateMasterLocationSchema),
+  updateLocation
+);
+router.delete(
+  '/locations/:id',
+  adminOnly,
+  validateParams(MasterIdParamSchema),
+  deleteLocation
+);
 
 export default router;

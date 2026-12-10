@@ -601,8 +601,8 @@ describe('FASE 2A: Casos Borde y Smart Defaults del Módulo de Laboratorio Clín
       .send({
         labAreaId: testArea.id,
         labExamId: testExam.id,
-        weekStartDate: '2026-11-09T00:00:00.000Z',
-        weekEndDate: '2026-11-15T23:59:59.000Z',
+        weekStartDate: '2026-11-16T00:00:00.000Z',
+        weekEndDate: '2026-11-22T23:59:59.000Z',
       });
     const runId = runRes.body.data.id;
 
@@ -736,8 +736,8 @@ describe('FASE 2A: Casos Borde y Smart Defaults del Módulo de Laboratorio Clín
       .send({
         labAreaId: testArea.id,
         labExamId: testExam.id,
-        weekStartDate: '2026-11-09T00:00:00.000Z',
-        weekEndDate: '2026-11-15T23:59:59.000Z',
+        weekStartDate: '2026-11-23T00:00:00.000Z',
+        weekEndDate: '2026-11-29T23:59:59.000Z',
       });
     const runId = runRes.body.data.id;
 

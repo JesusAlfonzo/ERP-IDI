@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { prisma } from '../config/prisma.js';
 import {
   LabUnitStatus,
@@ -49,6 +50,7 @@ export interface ConsumeLabUnitDTO {
   amountUsed: number;
   reason?: string | null;
   executedById: number;
+  userAreaIds?: number[] | null;
 }
 
 export interface ReagentConsumptionDTO {
@@ -65,6 +67,7 @@ export interface TransferLabUnitFridgeDTO {
   toFridgeId: number;
   reason?: string | null;
   executedById: number;
+  userAreaIds?: number[] | null;
 }
 
 export interface DiscardLabUnitDTO {
@@ -170,6 +173,7 @@ export interface CloseWeeklyRunItemDTO {
   labReagentUnitId: bigint | number | string;
   rolloverUnitId?: bigint | number | string | null;
   allowExpiredOverride?: boolean;
+  allowOverYield?: boolean;
   externalCalibratorUnitId?: bigint | number | string | null;
   patientUses: number;
   repeatUses?: number;
@@ -194,6 +198,7 @@ export interface CloseWeeklyRunDTO {
   totalValidPatientExams: number;
   notes?: string | null;
   allowExpiredOverride?: boolean;
+  allowOverYield?: boolean;
   consumptions: CloseWeeklyRunItemDTO[];
 }
 
@@ -211,6 +216,7 @@ export interface QuickConsumeReagentDTO {
   isPhysicallyExhausted?: boolean;
   reportedRemainingUses?: number | null;
   allowExpiredOverride?: boolean;
+  allowOverYield?: boolean;
   notes?: string | null;
   userId: number;
   userRoles?: string[];
@@ -225,6 +231,7 @@ export interface FailRunByCalibrationDTO {
   isPhysicallyExhausted?: boolean;
   reportedRemainingUses?: number | null;
   allowExpiredOverride?: boolean;
+  allowOverYield?: boolean;
   notes?: string | null;
   autoCloneNewRun?: boolean;
   userId: number;
@@ -240,6 +247,108 @@ export interface FilterConsumptionAuditLogDTO {
   startDate?: Date | string;
   endDate?: Date | string;
   userAreaIds?: number[] | null;
+}
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
+
+function getStartOfToday(): Date {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return today;
+}
+
+function isExpiredDate(expirationDate: Date | null | undefined): boolean {
+  if (!expirationDate) return false;
+  const expDay = new Date(expirationDate);
+  expDay.setHours(0, 0, 0, 0);
+  return expDay < getStartOfToday();
+}
+
+function generateUniqueLabCode(prefix: string): string {
+  const year = new Date().getFullYear();
+  const digits = crypto.randomInt(100000, 999999);
+  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `${prefix}-${year}-${digits}${suffix}`;
+}
+
+function assertFridgeOperational(
+  fridge: { code: string; status: FridgeStatus } | null | undefined
+): asserts fridge is { code: string; status: FridgeStatus } {
+  if (!fridge) {
+    throw createHttpError(404, 'Nevera no encontrada', 'NOT_FOUND');
+  }
+  if (fridge.status !== FridgeStatus.OPERATIVO) {
+    throw createHttpError(
+      409,
+      `La nevera ${fridge.code} no está operativa (estado: ${fridge.status})`,
+      'CONFLICT'
+    );
+  }
+}
+
+function assertUnitAccessibleByAreas(
+  unit: {
+    assignedLabAreaId: number | null;
+    ownershipType: StockOwnership;
+    product?: { allowedLabAreas?: { labAreaId: number }[] } | null;
+  },
+  userAreaIds?: number[] | null
+): void {
+  if (userAreaIds === undefined || userAreaIds === null) return;
+  if (unit.ownershipType === StockOwnership.RESEARCH_PROJECT) {
+    throw createHttpError(
+      403,
+      'Acceso denegado: la unidad pertenece a un proyecto de investigación',
+      'FORBIDDEN'
+    );
+  }
+  if (unit.assignedLabAreaId !== null) {
+    if (!userAreaIds.includes(unit.assignedLabAreaId)) {
+      throw createHttpError(
+        403,
+        'Acceso denegado: la unidad pertenece a otra área de laboratorio',
+        'FORBIDDEN'
+      );
+    }
+    return;
+  }
+  const allowedIds =
+    unit.product?.allowedLabAreas?.map((a) => a.labAreaId) ?? [];
+  if (allowedIds.length > 0 && !allowedIds.some((id) => userAreaIds.includes(id))) {
+    throw createHttpError(
+      403,
+      'Acceso denegado: el reactivo no está habilitado para sus áreas de laboratorio',
+      'FORBIDDEN'
+    );
+  }
+}
+
+function assertUnitCompatibleWithRunArea(
+  unit: {
+    unitCode: string;
+    assignedLabAreaId: number | null;
+  },
+  runLabAreaId: number
+): void {
+  if (unit.assignedLabAreaId !== null && unit.assignedLabAreaId !== runLabAreaId) {
+    throw createHttpError(
+      409,
+      `La unidad ${unit.unitCode} está asignada a otra área de laboratorio y no puede consumirse en esta corrida`,
+      'CONFLICT'
+    );
+  }
 }
 
 export class LabService {
@@ -384,29 +493,55 @@ export class LabService {
     }
 
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM stock_batches WHERE id = ${data.batchId} FOR UPDATE`;
+
       const batch = await tx.stockBatch.findUnique({
         where: { id: data.batchId },
         include: { product: { include: { baseUnit: true } } },
       });
 
-      if (!batch || (!batch.product.isReagent && !batch.product.isLabReagent)) {
-        throw new Error('El lote no existe o no corresponde a un reactivo');
+      if (!batch) {
+        throw createHttpError(404, 'El lote no existe', 'NOT_FOUND');
+      }
+      if (!batch.product.isReagent && !batch.product.isLabReagent) {
+        throw createHttpError(
+          400,
+          'El lote no corresponde a un reactivo de laboratorio',
+          'BAD_REQUEST'
+        );
+      }
+      if (batch.ownershipType === StockOwnership.RESEARCH_PROJECT) {
+        throw createHttpError(
+          409,
+          'No se puede consumir stock de investigación desde rutina clínica',
+          'CONFLICT'
+        );
       }
       if (batch.status !== BatchStatus.DISPONIBLE) {
-        throw new Error('Solo se pueden consumir lotes disponibles');
+        throw createHttpError(
+          409,
+          'Solo se pueden consumir lotes disponibles',
+          'CONFLICT'
+        );
+      }
+      if (isExpiredDate(batch.expirationDate)) {
+        throw createHttpError(
+          409,
+          `El lote ${batch.lotNumber} se encuentra vencido y no puede consumirse`,
+          'CONFLICT'
+        );
       }
       if (data.quantity > Number(batch.currentQuantity)) {
-        throw new Error(
-          `Cantidad insuficiente. Disponible: ${batch.currentQuantity}`
+        throw createHttpError(
+          409,
+          `Cantidad insuficiente. Disponible: ${batch.currentQuantity}`,
+          'CONFLICT'
         );
       }
 
-      const movementCount = await tx.stockMovement.count();
       const movement = await tx.stockMovement.create({
         data: {
-          referenceNumber: `MOV-LAB-${new Date().getFullYear()}-${String(
-            movementCount + 1
-          ).padStart(4, '0')}`,
+          referenceNumber: generateUniqueLabCode('MOV-LAB'),
           type: StockMovementType.DESPACHO_SOLICITUD,
           notes: `${data.diagnosticProtocol} | ${data.departmentSection}${
             data.notes ? ` | ${data.notes}` : ''
@@ -484,7 +619,10 @@ export class LabService {
     });
   }
 
-  static async getFridgeContents(fridgeId: number) {
+  static async getFridgeContents(
+    fridgeId: number,
+    userAreaIds?: number[] | null
+  ) {
     const fridge = await prisma.fridge.findUnique({
       where: { id: fridgeId },
       include: {
@@ -521,7 +659,24 @@ export class LabService {
         },
       },
     });
-    if (!fridge) throw new Error('Nevera no encontrada');
+    if (!fridge) {
+      throw createHttpError(404, 'Nevera no encontrada', 'NOT_FOUND');
+    }
+    if (userAreaIds !== undefined && userAreaIds !== null) {
+      return {
+        ...fridge,
+        labReagentUnits: fridge.labReagentUnits.filter((unit) => {
+          if (unit.ownershipType === StockOwnership.RESEARCH_PROJECT) {
+            return false;
+          }
+          if (unit.assignedLabAreaId !== null) {
+            return userAreaIds.includes(unit.assignedLabAreaId);
+          }
+          const allowed = unit.product.allowedLabAreas.map((a) => a.labAreaId);
+          return allowed.length === 0 || allowed.some((id) => userAreaIds.includes(id));
+        }),
+      };
+    }
     return fridge;
   }
 
@@ -529,13 +684,15 @@ export class LabService {
     unitId: bigint,
     fridgeId: number,
     executedById: number,
-    reason?: string | null
+    reason?: string | null,
+    userAreaIds?: number[] | null
   ) {
     return this.transferFridge({
       unitId,
       toFridgeId: fridgeId,
       reason: reason ?? 'Asignación inicial a nevera',
       executedById,
+      userAreaIds,
     });
   }
 
@@ -561,13 +718,15 @@ export class LabService {
       const fridge = await tx.fridge.findUnique({
         where: { id: data.fridgeId },
       });
-      if (!fridge) throw new Error('Nevera no encontrada');
+      assertFridgeOperational(fridge);
 
       const batch = await tx.stockBatch.findUnique({
         where: { id: data.batchId },
         include: { product: true },
       });
-      if (!batch) throw new Error('Lote no encontrado');
+      if (!batch) {
+        throw createHttpError(404, 'Lote no encontrado', 'NOT_FOUND');
+      }
 
       // Cantidad de cajas/unidades ingresadas a la nevera
       const boxesToIngress =
@@ -670,6 +829,13 @@ export class LabService {
   }
 
   static async createFridge(data: CreateFridgeDTO) {
+    const location = await prisma.location.findUnique({
+      where: { id: data.locationId },
+    });
+    if (!location) {
+      throw createHttpError(404, 'Ubicación no encontrada', 'NOT_FOUND');
+    }
+
     return prisma.fridge.create({
       data: {
         locationId: data.locationId,
@@ -823,7 +989,7 @@ export class LabService {
     });
   }
 
-  static async getLabUnitById(id: bigint) {
+  static async getLabUnitById(id: bigint, userAreaIds?: number[] | null) {
     const unit = await prisma.labReagentUnit.findUnique({
       where: { id },
       include: {
@@ -861,8 +1027,14 @@ export class LabService {
     });
 
     if (!unit) {
-      throw new Error('Frasco o unidad de laboratorio no encontrada');
+      throw createHttpError(
+        404,
+        'Frasco o unidad de laboratorio no encontrada',
+        'NOT_FOUND'
+      );
     }
+
+    assertUnitAccessibleByAreas(unit, userAreaIds);
 
     return unit;
   }
@@ -870,24 +1042,39 @@ export class LabService {
   /**
    * Apertura de un frasco sellado
    */
-  static async openLabUnit(unitId: bigint, openedById: number) {
+  static async openLabUnit(
+    unitId: bigint,
+    openedById: number,
+    userAreaIds?: number[] | null
+  ) {
     const unit = await prisma.labReagentUnit.findUnique({
       where: { id: unitId },
+      include: {
+        product: {
+          include: { allowedLabAreas: { select: { labAreaId: true } } },
+        },
+      },
     });
 
     if (!unit) {
-      throw new Error('Unidad no encontrada');
+      throw createHttpError(404, 'Unidad no encontrada', 'NOT_FOUND');
     }
 
+    assertUnitAccessibleByAreas(unit, userAreaIds);
+
     if (unit.status === LabUnitStatus.INTERNAL_QUARANTINE) {
-      throw new Error(
-        'No se puede abrir una unidad que se encuentra en CUARENTENA INTERNA'
+      throw createHttpError(
+        409,
+        'No se puede abrir una unidad que se encuentra en CUARENTENA INTERNA',
+        'CONFLICT'
       );
     }
 
-    if (unit.expirationDate && new Date(unit.expirationDate) < new Date()) {
-      throw new Error(
-        `No se puede abrir la unidad ${unit.unitCode} porque se encuentra VENCIDA (${new Date(unit.expirationDate).toISOString().slice(0, 10)})`
+    if (isExpiredDate(unit.expirationDate)) {
+      throw createHttpError(
+        400,
+        `No se puede abrir la unidad ${unit.unitCode} porque se encuentra VENCIDA (${new Date(unit.expirationDate!).toISOString().slice(0, 10)})`,
+        'BAD_REQUEST'
       );
     }
 
@@ -936,24 +1123,45 @@ export class LabService {
     }
 
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${data.unitId} FOR UPDATE`;
+
       const unit = await tx.labReagentUnit.findUnique({
         where: { id: data.unitId },
+        include: {
+          product: {
+            include: { allowedLabAreas: { select: { labAreaId: true } } },
+          },
+        },
       });
 
       if (!unit) {
-        throw new Error('Unidad no encontrada');
+        throw createHttpError(404, 'Unidad no encontrada', 'NOT_FOUND');
+      }
+
+      assertUnitAccessibleByAreas(unit, data.userAreaIds);
+
+      if (unit.ownershipType === StockOwnership.RESEARCH_PROJECT) {
+        throw createHttpError(
+          409,
+          'No se puede consumir una unidad de proyecto de investigación desde rutina clínica',
+          'CONFLICT'
+        );
       }
 
       // Regla de blindaje de cuarentena interna
       if (unit.status === LabUnitStatus.INTERNAL_QUARANTINE) {
-        throw new Error(
-          'El lote/frasco se encuentra en CUARENTENA INTERNA y sus usos están bloqueados para consumo'
+        throw createHttpError(
+          409,
+          'El lote/frasco se encuentra en CUARENTENA INTERNA y sus usos están bloqueados para consumo',
+          'CONFLICT'
         );
       }
 
       if (unit.status === LabUnitStatus.IN_TRANSIT_TO_LAB) {
-        throw new Error(
-          'El lote se encuentra EN TRÁNSITO al laboratorio, pendiente de validación de cadena de frío'
+        throw createHttpError(
+          409,
+          'El lote se encuentra EN TRÁNSITO al laboratorio, pendiente de validación de cadena de frío',
+          'CONFLICT'
         );
       }
 
@@ -962,8 +1170,18 @@ export class LabService {
         unit.status === LabUnitStatus.DISCARDED ||
         unit.status === LabUnitStatus.DESCARTADO
       ) {
-        throw new Error(
-          `No se puede consumir un reactivo en estado ${unit.status}`
+        throw createHttpError(
+          409,
+          `No se puede consumir un reactivo en estado ${unit.status}`,
+          'CONFLICT'
+        );
+      }
+
+      if (isExpiredDate(unit.expirationDate)) {
+        throw createHttpError(
+          409,
+          `La unidad ${unit.unitCode} se encuentra VENCIDA y su consumo está bloqueado`,
+          'CONFLICT'
         );
       }
 
@@ -971,8 +1189,10 @@ export class LabService {
         unit.remainingUses > 0 ? unit.remainingUses : Number(unit.currentVolume);
 
       if (data.amountUsed > availableUses) {
-        throw new Error(
-          `Usos/volumen insuficiente. Disponibles: ${availableUses}, solicitados: ${data.amountUsed}`
+        throw createHttpError(
+          409,
+          `Usos/volumen insuficiente. Disponibles: ${availableUses}, solicitados: ${data.amountUsed}`,
+          'CONFLICT'
         );
       }
 
@@ -1017,34 +1237,47 @@ export class LabService {
    */
   static async transferFridge(data: TransferLabUnitFridgeDTO) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${data.unitId} FOR UPDATE`;
+
       const unit = await tx.labReagentUnit.findUnique({
         where: { id: data.unitId },
+        include: {
+          product: {
+            include: { allowedLabAreas: { select: { labAreaId: true } } },
+          },
+        },
       });
 
       if (!unit) {
-        throw new Error('Unidad no encontrada');
+        throw createHttpError(404, 'Unidad no encontrada', 'NOT_FOUND');
       }
+
+      assertUnitAccessibleByAreas(unit, data.userAreaIds);
 
       if (
         unit.status === LabUnitStatus.AGOTADO ||
         unit.status === LabUnitStatus.DISCARDED ||
         unit.status === LabUnitStatus.DESCARTADO
       ) {
-        throw new Error(
-          `No se puede trasladar una unidad en estado ${unit.status}`
+        throw createHttpError(
+          409,
+          `No se puede trasladar una unidad en estado ${unit.status}`,
+          'CONFLICT'
         );
       }
 
       if (unit.fridgeId === data.toFridgeId) {
-        throw new Error('La unidad ya se encuentra en la nevera destino');
+        throw createHttpError(
+          409,
+          'La unidad ya se encuentra en la nevera destino',
+          'CONFLICT'
+        );
       }
 
       const targetFridge = await tx.fridge.findUnique({
         where: { id: data.toFridgeId },
       });
-      if (!targetFridge) {
-        throw new Error('Nevera destino no encontrada');
-      }
+      assertFridgeOperational(targetFridge);
 
       await tx.labStockMovement.create({
         data: {
@@ -1081,7 +1314,7 @@ export class LabService {
       });
 
       if (!unit) {
-        throw new Error('Unidad no encontrada');
+        throw createHttpError(404, 'Unidad no encontrada', 'NOT_FOUND');
       }
 
       if (
@@ -1089,7 +1322,11 @@ export class LabService {
         unit.status === LabUnitStatus.DESCARTADO ||
         unit.status === LabUnitStatus.AGOTADO
       ) {
-        throw new Error(`La unidad ya se encuentra en estado ${unit.status}`);
+        throw createHttpError(
+          409,
+          `La unidad ya se encuentra en estado ${unit.status}`,
+          'CONFLICT'
+        );
       }
 
       await tx.labStockMovement.create({
@@ -1132,7 +1369,7 @@ export class LabService {
       });
 
       if (!unit) {
-        throw new Error('Unidad de reactivo no encontrada');
+        throw createHttpError(404, 'Unidad de reactivo no encontrada', 'NOT_FOUND');
       }
 
       if (
@@ -1203,7 +1440,7 @@ export class LabService {
       });
 
       if (!incident) {
-        throw new Error('Incidencia de cuarentena no encontrada');
+        throw createHttpError(404, 'Incidencia de cuarentena no encontrada', 'NOT_FOUND');
       }
 
       if (incident.resolutionStatus !== QuarantineResolutionStatus.PENDING) {
@@ -1349,7 +1586,7 @@ export class LabService {
     });
   }
 
-  static async getLabAreaById(id: number) {
+  static async getLabAreaById(id: number, userAreaIds?: number[] | null) {
     const area = await prisma.labArea.findUnique({
       where: { id },
       include: {
@@ -1368,7 +1605,19 @@ export class LabService {
     });
 
     if (!area) {
-      throw new Error('Área de laboratorio no encontrada');
+      throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
+    }
+
+    if (
+      userAreaIds !== undefined &&
+      userAreaIds !== null &&
+      !userAreaIds.includes(area.id)
+    ) {
+      throw createHttpError(
+        403,
+        'Acceso denegado a esta área de laboratorio',
+        'FORBIDDEN'
+      );
     }
 
     return area;
@@ -1385,6 +1634,11 @@ export class LabService {
   }
 
   static async updateLabArea(id: number, data: UpdateLabAreaDTO) {
+    const existing = await prisma.labArea.findUnique({ where: { id } });
+    if (!existing) {
+      throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
+    }
+
     return prisma.labArea.update({
       where: { id },
       data: {
@@ -1398,7 +1652,9 @@ export class LabService {
   static async assignUsersToLabArea(labAreaId: number, userIds: number[]) {
     return prisma.$transaction(async (tx) => {
       const area = await tx.labArea.findUnique({ where: { id: labAreaId } });
-      if (!area) throw new Error('Área de laboratorio no encontrada');
+      if (!area) {
+        throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
+      }
 
       await tx.userLabArea.deleteMany({ where: { labAreaId } });
 
@@ -1485,7 +1741,7 @@ export class LabService {
     });
   }
 
-  static async getLabExamById(id: number) {
+  static async getLabExamById(id: number, userAreaIds?: number[] | null) {
     const exam = await prisma.labExam.findUnique({
       where: { id },
       include: {
@@ -1499,7 +1755,20 @@ export class LabService {
     });
 
     if (!exam) {
-      throw new Error('Examen de laboratorio no encontrado');
+      throw createHttpError(404, 'Examen de laboratorio no encontrado', 'NOT_FOUND');
+    }
+
+    if (
+      userAreaIds !== undefined &&
+      userAreaIds !== null &&
+      exam.areaId !== null &&
+      !userAreaIds.includes(exam.areaId)
+    ) {
+      throw createHttpError(
+        403,
+        'Acceso denegado a este examen de laboratorio',
+        'FORBIDDEN'
+      );
     }
 
     return exam;
@@ -1541,6 +1810,11 @@ export class LabService {
 
   static async updateLabExam(id: number, data: UpdateLabExamDTO) {
     return prisma.$transaction(async (tx) => {
+      const existing = await tx.labExam.findUnique({ where: { id } });
+      if (!existing) {
+        throw createHttpError(404, 'Examen de laboratorio no encontrado', 'NOT_FOUND');
+      }
+
       await tx.labExam.update({
         where: { id },
         data: {
@@ -1619,12 +1893,29 @@ export class LabService {
       const area = await tx.labArea.findUnique({
         where: { id: data.labAreaId },
       });
-      if (!area || !area.isActive) {
-        throw new Error('El área de laboratorio no existe o está inactiva');
+      if (!area) {
+        throw createHttpError(404, 'El área de laboratorio no existe', 'NOT_FOUND');
+      }
+      if (!area.isActive) {
+        throw createHttpError(409, 'El área de laboratorio está inactiva', 'CONFLICT');
       }
 
-      const count = await tx.labInternalRequest.count();
-      const code = `REQ-LAB-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+      const productIds = Array.from(
+        new Set(data.items.map((item) => BigInt(item.productId)))
+      );
+      const foundProducts = await tx.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true },
+      });
+      if (foundProducts.length !== productIds.length) {
+        throw createHttpError(
+          404,
+          'Uno o más productos solicitados no existen',
+          'NOT_FOUND'
+        );
+      }
+
+      const code = generateUniqueLabCode('REQ-LAB');
 
       return tx.labInternalRequest.create({
         data: {
@@ -1773,7 +2064,11 @@ export class LabService {
     });
 
     if (!request) {
-      throw new Error('Solicitud interna de laboratorio no encontrada');
+      throw createHttpError(
+        404,
+        'Solicitud interna de laboratorio no encontrada',
+        'NOT_FOUND'
+      );
     }
 
     if (
@@ -1781,7 +2076,11 @@ export class LabService {
       userAreaIds !== null &&
       !userAreaIds.includes(request.labAreaId)
     ) {
-      throw new Error('Acceso denegado a esta solicitud de laboratorio');
+      throw createHttpError(
+        403,
+        'Acceso denegado a esta solicitud de laboratorio',
+        'FORBIDDEN'
+      );
     }
 
     return request;
@@ -1800,14 +2099,18 @@ export class LabService {
     });
 
     if (!request) {
-      throw new Error('Solicitud interna de laboratorio no encontrada');
+      throw createHttpError(
+        404,
+        'Solicitud interna de laboratorio no encontrada',
+        'NOT_FOUND'
+      );
     }
 
     const suggestions = [];
+    const todayStart = getStartOfToday();
 
     for (const item of request.items) {
       // Candidatos disponibles en stock clínico vigentes (no vencidos)
-      const now = new Date();
       const candidateUnits = await prisma.labReagentUnit.findMany({
         where: {
           productId: item.productId,
@@ -1818,7 +2121,7 @@ export class LabService {
           remainingUses: { gt: 0 },
           OR: [
             { expirationDate: null },
-            { expirationDate: { gte: now } },
+            { expirationDate: { gte: todayStart } },
           ],
         },
         include: {
@@ -1871,33 +2174,73 @@ export class LabService {
     data: ApproveInternalRequestDTO
   ) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM lab_internal_requests WHERE id = ${requestId} FOR UPDATE`;
+
       const request = await tx.labInternalRequest.findUnique({
         where: { id: requestId },
         include: { items: true },
       });
 
       if (!request) {
-        throw new Error('Solicitud interna no encontrada');
+        throw createHttpError(404, 'Solicitud interna no encontrada', 'NOT_FOUND');
       }
 
       if (request.status !== LabInternalRequestStatus.PENDING) {
-        throw new Error('Solo se pueden aprobar solicitudes en estado PENDING');
+        throw createHttpError(
+          409,
+          'Solo se pueden aprobar solicitudes en estado PENDING',
+          'CONFLICT'
+        );
       }
 
       if (data.itemAssignments && data.itemAssignments.length > 0) {
+        const itemsById = new Map(request.items.map((it) => [it.id, it]));
+
+        // Ordenar unitIds para bloquear de forma determinista y evitar deadlocks
+        const sortedUnitIds = Array.from(
+          new Set(data.itemAssignments.map((a) => BigInt(a.assignedLabUnitId)))
+        ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+        for (const uid of sortedUnitIds) {
+          await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${uid} FOR UPDATE`;
+        }
+
         for (const assignment of data.itemAssignments) {
+          const reqItem = itemsById.get(assignment.itemId);
+          if (!reqItem) {
+            throw createHttpError(
+              400,
+              `El ítem ${assignment.itemId} no pertenece a esta solicitud interna`,
+              'BAD_REQUEST'
+            );
+          }
+
           const unitId = BigInt(assignment.assignedLabUnitId);
           const unit = await tx.labReagentUnit.findUnique({
             where: { id: unitId },
           });
 
           if (!unit) {
-            throw new Error(`Unidad ${assignment.assignedLabUnitId} no encontrada`);
+            throw createHttpError(
+              404,
+              `Unidad ${assignment.assignedLabUnitId} no encontrada`,
+              'NOT_FOUND'
+            );
+          }
+
+          if (unit.productId !== reqItem.productId) {
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} no corresponde al reactivo solicitado en el ítem ${assignment.itemId}`,
+              'CONFLICT'
+            );
           }
 
           if (unit.ownershipType === StockOwnership.RESEARCH_PROJECT) {
-            throw new Error(
-              `La unidad ${unit.unitCode} pertenece a un proyecto de investigación y no puede asignarse a rutina clínica`
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} pertenece a un proyecto de investigación y no puede asignarse a rutina clínica`,
+              'CONFLICT'
             );
           }
 
@@ -1909,8 +2252,37 @@ export class LabService {
             LabUnitStatus.IN_TRANSIT_TO_LAB,
           ];
           if (blockedStatuses.includes(unit.status)) {
-            throw new Error(
-              `La unidad ${unit.unitCode} no está disponible (estado: ${unit.status})`
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} no está disponible (estado: ${unit.status})`,
+              'CONFLICT'
+            );
+          }
+
+          if (isExpiredDate(unit.expirationDate)) {
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} se encuentra VENCIDA y no puede asignarse a una solicitud`,
+              'CONFLICT'
+            );
+          }
+
+          if (unit.remainingUses <= 0) {
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} no tiene usos disponibles (stock 0)`,
+              'CONFLICT'
+            );
+          }
+
+          if (
+            unit.assignedLabAreaId !== null &&
+            unit.assignedLabAreaId !== request.labAreaId
+          ) {
+            throw createHttpError(
+              409,
+              `La unidad ${unit.unitCode} ya se encuentra asignada a otra área de laboratorio`,
+              'CONFLICT'
             );
           }
 
@@ -1970,15 +2342,17 @@ export class LabService {
       });
 
       if (!request) {
-        throw new Error('Solicitud interna no encontrada');
+        throw createHttpError(404, 'Solicitud interna no encontrada', 'NOT_FOUND');
       }
 
       if (
         request.status !== LabInternalRequestStatus.APPROVED &&
         request.status !== LabInternalRequestStatus.PENDING
       ) {
-        throw new Error(
-          'Solo se pueden entregar solicitudes en estado PENDING o APPROVED'
+        throw createHttpError(
+          409,
+          'Solo se pueden entregar solicitudes en estado PENDING o APPROVED',
+          'CONFLICT'
         );
       }
 
@@ -2034,11 +2408,15 @@ export class LabService {
     });
 
     if (!request) {
-      throw new Error('Solicitud interna no encontrada');
+      throw createHttpError(404, 'Solicitud interna no encontrada', 'NOT_FOUND');
     }
 
     if (request.status !== LabInternalRequestStatus.PENDING) {
-      throw new Error('Solo se pueden rechazar solicitudes en estado PENDING');
+      throw createHttpError(
+        409,
+        'Solo se pueden rechazar solicitudes en estado PENDING',
+        'CONFLICT'
+      );
     }
 
     return prisma.labInternalRequest.update({
@@ -2069,27 +2447,92 @@ export class LabService {
   // ==========================================
 
   static async createWeeklyRun(data: CreateWeeklyRunDTO) {
-    const count = await prisma.labWeeklyRun.count();
-    const code = `RUN-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+    const start = new Date(data.weekStartDate);
+    const end = new Date(data.weekEndDate);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
+      throw createHttpError(
+        400,
+        'Rango de fechas inválido: weekEndDate no puede ser anterior a weekStartDate',
+        'BAD_REQUEST'
+      );
+    }
 
-    return prisma.labWeeklyRun.create({
-      data: {
-        code,
-        labAreaId: data.labAreaId,
-        labExamId: data.labExamId,
-        bioanalystId: data.bioanalystId,
-        weekStartDate: new Date(data.weekStartDate),
-        weekEndDate: new Date(data.weekEndDate),
-        status: LabWeeklyRunStatus.OPEN_ACCUMULATING,
-        notes: data.notes?.trim() ?? null,
-      },
-      include: {
-        labArea: true,
-        labExam: true,
-        bioanalyst: {
-          select: { id: true, fullName: true, username: true },
+    return prisma.$transaction(async (tx) => {
+      const area = await tx.labArea.findUnique({
+        where: { id: data.labAreaId },
+      });
+      if (!area) {
+        throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
+      }
+      if (!area.isActive) {
+        throw createHttpError(
+          409,
+          'No se pueden abrir corridas en un área de laboratorio inactiva',
+          'CONFLICT'
+        );
+      }
+
+      const exam = await tx.labExam.findUnique({
+        where: { id: data.labExamId },
+      });
+      if (!exam) {
+        throw createHttpError(404, 'Examen de laboratorio no encontrado', 'NOT_FOUND');
+      }
+      if (!exam.isActive) {
+        throw createHttpError(
+          409,
+          'No se pueden abrir corridas para un examen inactivo',
+          'CONFLICT'
+        );
+      }
+      if (exam.areaId !== null && exam.areaId !== data.labAreaId) {
+        throw createHttpError(
+          409,
+          'El examen seleccionado pertenece a otra área de laboratorio',
+          'CONFLICT'
+        );
+      }
+
+      const existingOpen = await tx.labWeeklyRun.findFirst({
+        where: {
+          labAreaId: data.labAreaId,
+          labExamId: data.labExamId,
+          weekStartDate: start,
+          weekEndDate: end,
+          status: LabWeeklyRunStatus.OPEN_ACCUMULATING,
         },
-      },
+        select: { id: true, code: true },
+      });
+
+      if (existingOpen) {
+        throw createHttpError(
+          409,
+          `Ya existe una corrida semanal abierta (${existingOpen.code}) para esta área, examen y semana`,
+          'CONFLICT'
+        );
+      }
+
+      const code = generateUniqueLabCode('RUN');
+
+      return tx.labWeeklyRun.create({
+        data: {
+          code,
+          labAreaId: data.labAreaId,
+          labExamId: data.labExamId,
+          bioanalystId: data.bioanalystId,
+          weekStartDate: start,
+          weekEndDate: end,
+          status: LabWeeklyRunStatus.OPEN_ACCUMULATING,
+          notes: data.notes?.trim() ?? null,
+        },
+        include: {
+          labArea: true,
+          labExam: true,
+          bioanalyst: {
+            select: { id: true, fullName: true, username: true },
+          },
+        },
+      });
     });
   }
 
@@ -2186,7 +2629,7 @@ export class LabService {
     });
 
     if (!run) {
-      throw new Error('Corrida semanal no encontrada');
+      throw createHttpError(404, 'Corrida semanal no encontrada', 'NOT_FOUND');
     }
 
     if (
@@ -2194,7 +2637,11 @@ export class LabService {
       userAreaIds !== null &&
       !userAreaIds.includes(run.labAreaId)
     ) {
-      throw new Error('Acceso denegado a esta corrida semanal');
+      throw createHttpError(
+        403,
+        'Acceso denegado a esta corrida semanal',
+        'FORBIDDEN'
+      );
     }
 
     return run;
@@ -2218,17 +2665,53 @@ export class LabService {
       throw new Error('La corrida debe tener al menos un reactivo o consumo registrado');
     }
 
+    await tx.$queryRaw`SELECT id FROM lab_weekly_runs WHERE id = ${data.runId} FOR UPDATE`;
+
     const run = await tx.labWeeklyRun.findUnique({
         where: { id: data.runId },
         include: { labArea: true, labExam: true },
       });
 
       if (!run) {
-        throw new Error('Corrida semanal no encontrada');
+        throw createHttpError(404, 'Corrida semanal no encontrada', 'NOT_FOUND');
+      }
+
+      if (data.userRoles && data.userRoles.length > 0) {
+        const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+          data.bioanalystId,
+          data.userRoles
+        );
+        if (userAreaIds !== null && !userAreaIds.includes(run.labAreaId)) {
+          throw createHttpError(
+            403,
+            'No posee privilegios para operar sobre corridas de esta área de laboratorio',
+            'FORBIDDEN'
+          );
+        }
       }
 
       if (run.status !== LabWeeklyRunStatus.OPEN_ACCUMULATING) {
-        throw new Error('Solo se pueden cerrar corridas en estado OPEN_ACCUMULATING');
+        throw createHttpError(
+          409,
+          'Solo se pueden cerrar corridas en estado OPEN_ACCUMULATING',
+          'CONFLICT'
+        );
+      }
+
+      // Bloqueo pesimista determinista (ordenado por id) sobre todas las unidades involucradas
+      const unitIdsToLock = new Set<bigint>();
+      for (const item of data.consumptions) {
+        unitIdsToLock.add(BigInt(item.labReagentUnitId));
+        if (item.rolloverUnitId) unitIdsToLock.add(BigInt(item.rolloverUnitId));
+        if (item.externalCalibratorUnitId) {
+          unitIdsToLock.add(BigInt(item.externalCalibratorUnitId));
+        }
+      }
+      const sortedUnitIdsToLock = Array.from(unitIdsToLock).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0
+      );
+      for (const uid of sortedUnitIdsToLock) {
+        await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${uid} FOR UPDATE`;
       }
 
       const blockedStatuses: LabUnitStatus[] = [
@@ -2321,9 +2804,14 @@ export class LabService {
         });
 
         if (!primaryUnit) {
-          throw new Error(`Unidad de reactivo principal ${item.labReagentUnitId} no encontrada`);
+          throw createHttpError(
+            404,
+            `Unidad de reactivo principal ${item.labReagentUnitId} no encontrada`,
+            'NOT_FOUND'
+          );
         }
 
+        assertUnitCompatibleWithRunArea(primaryUnit, run.labAreaId);
         validateUnitForClinicalConsumption(
           primaryUnit,
           'principal',
@@ -2361,11 +2849,14 @@ export class LabService {
           });
 
           if (!calibratorUnit) {
-            throw new Error(
-              `Unidad de calibrador externo ${item.externalCalibratorUnitId} no encontrada`
+            throw createHttpError(
+              404,
+              `Unidad de calibrador externo ${item.externalCalibratorUnitId} no encontrada`,
+              'NOT_FOUND'
             );
           }
 
+          assertUnitCompatibleWithRunArea(calibratorUnit, run.labAreaId);
           validateUnitForClinicalConsumption(
             calibratorUnit,
             'calibrador externo',
@@ -2395,11 +2886,14 @@ export class LabService {
           });
 
           if (!rolloverUnit) {
-            throw new Error(
-              `Unidad de relevo (rollover) ${item.rolloverUnitId} no encontrada`
+            throw createHttpError(
+              404,
+              `Unidad de relevo (rollover) ${item.rolloverUnitId} no encontrada`,
+              'NOT_FOUND'
             );
           }
 
+          assertUnitCompatibleWithRunArea(rolloverUnit, run.labAreaId);
           validateUnitForClinicalConsumption(
             rolloverUnit,
             'frasco de relevo',
@@ -2595,6 +3089,15 @@ export class LabService {
               : rolloverUnit.status;
 
           if (bExpectedRem < 0) {
+            const allowOverYield =
+              (item.allowOverYield ?? data.allowOverYield) === true;
+            if (!allowOverYield) {
+              throw createHttpError(
+                409,
+                `Stock insuficiente en frasco de relevo ${rolloverUnit.unitCode}. Disponibles: ${bCurrentRem}, solicitados: ${usesFromB}. Envíe allowOverYield: true si hubo sobre-rendimiento real.`,
+                'CONFLICT'
+              );
+            }
             const extraB = Math.abs(bExpectedRem);
             bVarianceDelta += extraB;
             bNewRem = 0;
@@ -2775,6 +3278,15 @@ export class LabService {
               : null;
 
           if (primaryExpectedRem < 0) {
+            const allowOverYield =
+              (item.allowOverYield ?? data.allowOverYield) === true;
+            if (!allowOverYield) {
+              throw createHttpError(
+                409,
+                `Stock insuficiente en unidad ${primaryUnit.unitCode}. Disponibles: ${primaryCurrentRem}, solicitados: ${totalDeductedUses}. Envíe allowOverYield: true si hubo sobre-rendimiento real.`,
+                'CONFLICT'
+              );
+            }
             // Rendimiento superior al teórico (Over-yield)
             const extraYield = Math.abs(primaryExpectedRem);
             primaryVarianceDelta += extraYield;
@@ -2993,6 +3505,15 @@ export class LabService {
               : calibratorUnit.status;
 
           if (calExpectedRem < 0) {
+            const allowOverYield =
+              (item.allowOverYield ?? data.allowOverYield) === true;
+            if (!allowOverYield) {
+              throw createHttpError(
+                409,
+                `Stock insuficiente en calibrador ${calibratorUnit.unitCode}. Disponibles: ${calCurrentRem}, solicitados: ${calibratorUses}. Envíe allowOverYield: true si hubo sobre-rendimiento real.`,
+                'CONFLICT'
+              );
+            }
             const extra = Math.abs(calExpectedRem);
             calVarianceDelta += extra;
             calNewRem = 0;
@@ -3158,26 +3679,67 @@ export class LabService {
    */
   static async quickConsumeReagent(data: QuickConsumeReagentDTO) {
     if (data.validPatientsCount <= 0) {
-      throw new Error('El conteo de pacientes válidos debe ser al menos 1');
+      throw createHttpError(
+        400,
+        'El conteo de pacientes válidos debe ser al menos 1',
+        'BAD_REQUEST'
+      );
+    }
+
+    if (data.userRoles && data.userRoles.length > 0) {
+      const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+        data.userId,
+        data.userRoles
+      );
+      if (userAreaIds !== null && !userAreaIds.includes(data.labAreaId)) {
+        throw createHttpError(
+          403,
+          'No posee privilegios para registrar consumos en esta área de laboratorio',
+          'FORBIDDEN'
+        );
+      }
     }
 
     return prisma.$transaction(async (tx) => {
+      const area = await tx.labArea.findUnique({
+        where: { id: data.labAreaId },
+      });
+      if (!area) {
+        throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
+      }
+      if (!area.isActive) {
+        throw createHttpError(409, 'El área de laboratorio está inactiva', 'CONFLICT');
+      }
+
       const unit = await tx.labReagentUnit.findUnique({
         where: { id: BigInt(data.unitId) },
       });
       if (!unit) {
-        throw new Error(`Unidad de reactivo #${data.unitId} no encontrada`);
+        throw createHttpError(
+          404,
+          `Unidad de reactivo #${data.unitId} no encontrada`,
+          'NOT_FOUND'
+        );
       }
 
       const exam = await tx.labExam.findUnique({
         where: { id: data.examId },
       });
       if (!exam) {
-        throw new Error(`Examen #${data.examId} no encontrado`);
+        throw createHttpError(404, `Examen #${data.examId} no encontrado`, 'NOT_FOUND');
+      }
+      if (!exam.isActive) {
+        throw createHttpError(409, 'El examen de laboratorio está inactivo', 'CONFLICT');
+      }
+      if (exam.areaId !== null && exam.areaId !== data.labAreaId) {
+        throw createHttpError(
+          409,
+          'El examen seleccionado pertenece a otra área de laboratorio',
+          'CONFLICT'
+        );
       }
 
-      const count = await tx.labWeeklyRun.count();
-      const code = `RUN-QC-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+      const code = generateUniqueLabCode('RUN-QC');
       const now = new Date();
 
       const run = await tx.labWeeklyRun.create({
@@ -3202,6 +3764,7 @@ export class LabService {
         totalValidPatientExams: data.validPatientsCount,
         notes: run.notes,
         allowExpiredOverride: data.allowExpiredOverride,
+        allowOverYield: data.allowOverYield,
         consumptions: [
           {
             labReagentUnitId: data.unitId,
@@ -3229,18 +3792,40 @@ export class LabService {
    */
   static async failRunByCalibration(data: FailRunByCalibrationDTO) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM lab_weekly_runs WHERE id = ${data.runId} FOR UPDATE`;
+
       const run = await tx.labWeeklyRun.findUnique({
         where: { id: data.runId },
         include: { labArea: true, labExam: true },
       });
 
       if (!run) {
-        throw new Error(`Corrida semanal #${data.runId} no encontrada`);
+        throw createHttpError(
+          404,
+          `Corrida semanal #${data.runId} no encontrada`,
+          'NOT_FOUND'
+        );
+      }
+
+      if (data.userRoles && data.userRoles.length > 0) {
+        const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+          data.userId,
+          data.userRoles
+        );
+        if (userAreaIds !== null && !userAreaIds.includes(run.labAreaId)) {
+          throw createHttpError(
+            403,
+            'No posee privilegios para operar sobre corridas de esta área de laboratorio',
+            'FORBIDDEN'
+          );
+        }
       }
 
       if (run.status !== LabWeeklyRunStatus.OPEN_ACCUMULATING) {
-        throw new Error(
-          `Solo se pueden fallar corridas en estado ${LabWeeklyRunStatus.OPEN_ACCUMULATING}`
+        throw createHttpError(
+          409,
+          `Solo se pueden fallar corridas en estado ${LabWeeklyRunStatus.OPEN_ACCUMULATING}`,
+          'CONFLICT'
         );
       }
 
@@ -3268,6 +3853,7 @@ export class LabService {
         totalValidPatientExams: 0,
         notes: failNotes,
         allowExpiredOverride: data.allowExpiredOverride,
+        allowOverYield: data.allowOverYield,
         consumptions: [
           {
             labReagentUnitId: data.unitId,
@@ -3286,8 +3872,7 @@ export class LabService {
 
       let clonedRun = null;
       if (data.autoCloneNewRun !== false) {
-        const count = await tx.labWeeklyRun.count();
-        const newCode = `RUN-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+        const newCode = generateUniqueLabCode('RUN');
 
         clonedRun = await tx.labWeeklyRun.create({
           data: {
@@ -3338,7 +3923,11 @@ export class LabService {
       });
 
       if (!audit) {
-        throw new Error(`Auditoría de nevera #${auditId} no encontrada`);
+        throw createHttpError(
+          404,
+          `Auditoría de nevera #${auditId} no encontrada`,
+          'NOT_FOUND'
+        );
       }
 
       for (const item of audit.items) {

@@ -53,7 +53,16 @@ export const getFridgeContents = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const contents = await LabService.getFridgeContents(Number(req.params.id));
+    const userAreaIds = req.user?.id
+      ? await LabService.getUserAuthorizedAreaIds(
+          req.user.id,
+          req.user.roles ?? []
+        )
+      : null;
+    const contents = await LabService.getFridgeContents(
+      Number(req.params.id),
+      userAreaIds
+    );
     res
       .status(200)
       .json({ status: 'SUCCESS', data: serializeBigInt(contents) });
@@ -87,19 +96,25 @@ export const assignUnitToFridge = async (
     }
 
     const { unitId, fridgeId, reason } = req.body;
-    if (!unitId || !fridgeId) {
+    const resolvedFridgeId = fridgeId ?? req.params.id;
+    if (!unitId || !resolvedFridgeId) {
       res.status(400).json({
         status: 'BAD_REQUEST',
         message: 'unitId y fridgeId son obligatorios',
       });
       return;
     }
-    // Orden corregido: unitId, fridgeId, executedById, reason
+    const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+      req.user.id,
+      userRoles
+    );
+    // Orden corregido: unitId, fridgeId, executedById, reason, userAreaIds
     const unit = await LabService.assignUnitToFridge(
       BigInt(unitId),
-      Number(fridgeId),
+      Number(resolvedFridgeId),
       req.user.id,
-      reason ? String(reason) : null
+      reason ? String(reason) : null,
+      userAreaIds
     );
     res.status(200).json({ status: 'SUCCESS', data: serializeBigInt(unit) });
   } catch (error) {
@@ -471,7 +486,14 @@ export const getLabUnitById = async (
       return;
     }
 
-    const unit = await LabService.getLabUnitById(BigInt(id));
+    const userAreaIds = req.user?.id
+      ? await LabService.getUserAuthorizedAreaIds(
+          req.user.id,
+          req.user.roles ?? []
+        )
+      : null;
+
+    const unit = await LabService.getLabUnitById(BigInt(id), userAreaIds);
 
     res.status(200).json({
       status: 'SUCCESS',
@@ -516,7 +538,16 @@ export const openLabUnit = async (
       return;
     }
 
-    const unit = await LabService.openLabUnit(BigInt(id), req.user.id);
+    const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+      req.user.id,
+      userRoles
+    );
+
+    const unit = await LabService.openLabUnit(
+      BigInt(id),
+      req.user.id,
+      userAreaIds
+    );
 
     res.status(200).json({
       status: 'SUCCESS',
@@ -572,11 +603,17 @@ export const consumeLabUnit = async (
       return;
     }
 
+    const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+      req.user.id,
+      userRoles
+    );
+
     const unit = await LabService.consumeLabUnit({
       unitId: BigInt(id),
       amountUsed: Number(amountUsed),
       reason: reason ? String(reason) : null,
       executedById: req.user.id,
+      userAreaIds,
     });
 
     res.status(200).json({
@@ -633,11 +670,17 @@ export const transferFridge = async (
       return;
     }
 
+    const userAreaIds = await LabService.getUserAuthorizedAreaIds(
+      req.user.id,
+      userRoles
+    );
+
     const unit = await LabService.transferFridge({
       unitId: BigInt(id),
       toFridgeId: Number(toFridgeId),
       reason: reason ? String(reason) : null,
       executedById: req.user.id,
+      userAreaIds,
     });
 
     res.status(200).json({
@@ -860,7 +903,16 @@ export const getLabAreaById = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const area = await LabService.getLabAreaById(Number(req.params.id));
+    const userAreaIds = req.user?.id
+      ? await LabService.getUserAuthorizedAreaIds(
+          req.user.id,
+          req.user.roles ?? []
+        )
+      : null;
+    const area = await LabService.getLabAreaById(
+      Number(req.params.id),
+      userAreaIds
+    );
     res.status(200).json({
       status: 'SUCCESS',
       data: serializeBigInt(area),
@@ -982,6 +1034,14 @@ export const getUserLabAreas = async (
       return;
     }
 
+    if (!isGlobalManager && req.params.id && Number(req.params.id) !== req.user?.id) {
+      res.status(403).json({
+        status: 'FORBIDDEN',
+        message: 'Acceso denegado: no puede consultar las áreas de otro usuario',
+      });
+      return;
+    }
+
     const areas = await LabService.getUserLabAreas(userId);
     res.status(200).json({
       status: 'SUCCESS',
@@ -1029,7 +1089,16 @@ export const getLabExamById = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const exam = await LabService.getLabExamById(Number(req.params.id));
+    const userAreaIds = req.user?.id
+      ? await LabService.getUserAuthorizedAreaIds(
+          req.user.id,
+          req.user.roles ?? []
+        )
+      : null;
+    const exam = await LabService.getLabExamById(
+      Number(req.params.id),
+      userAreaIds
+    );
     res.status(200).json({
       status: 'SUCCESS',
       data: serializeBigInt(exam),
@@ -1272,13 +1341,15 @@ export const approveInternalRequest = async (
       return;
     }
 
-    const { reviewNotes, itemAssignments } = req.body;
+    const { reviewNotes, preserveSealed, itemAssignments } = req.body;
 
     const request = await LabService.approveInternalRequest(
       Number(req.params.id),
       {
         reviewedById: req.user.id,
         reviewNotes: reviewNotes ? String(reviewNotes) : null,
+        preserveSealed:
+          preserveSealed !== undefined ? Boolean(preserveSealed) : undefined,
         itemAssignments: Array.isArray(itemAssignments)
           ? itemAssignments.map((a: any) => ({
               itemId: Number(a.itemId),
@@ -1495,6 +1566,7 @@ export const closeWeeklyRun = async (
       notes,
       consumptions,
       allowExpiredOverride,
+      allowOverYield,
     } = req.body;
     if (!Array.isArray(consumptions) || consumptions.length === 0) {
       res.status(400).json({
@@ -1512,6 +1584,8 @@ export const closeWeeklyRun = async (
       notes: notes ? String(notes) : null,
       allowExpiredOverride:
         allowExpiredOverride !== undefined ? Boolean(allowExpiredOverride) : undefined,
+      allowOverYield:
+        allowOverYield !== undefined ? Boolean(allowOverYield) : undefined,
       consumptions: consumptions.map((c: any) => ({
         labReagentUnitId: BigInt(c.labReagentUnitId),
         rolloverUnitId: c.rolloverUnitId ? BigInt(c.rolloverUnitId) : undefined,
@@ -1520,6 +1594,12 @@ export const closeWeeklyRun = async (
             ? Boolean(c.allowExpiredOverride)
             : allowExpiredOverride !== undefined
             ? Boolean(allowExpiredOverride)
+            : undefined,
+        allowOverYield:
+          c.allowOverYield !== undefined
+            ? Boolean(c.allowOverYield)
+            : allowOverYield !== undefined
+            ? Boolean(allowOverYield)
             : undefined,
         externalCalibratorUnitId: c.externalCalibratorUnitId
           ? BigInt(c.externalCalibratorUnitId)
@@ -1601,6 +1681,7 @@ export const quickConsumeReagent = async (
       reportedRemainingUses,
       notes,
       allowExpiredOverride,
+      allowOverYield,
       calibratorUses,
       controlUses,
     } = req.body;
@@ -1638,6 +1719,7 @@ export const quickConsumeReagent = async (
           : undefined,
       notes: notes ? String(notes) : null,
       allowExpiredOverride: Boolean(allowExpiredOverride),
+      allowOverYield: Boolean(allowOverYield),
       calibratorUses: calibratorUses !== undefined ? Number(calibratorUses) : undefined,
       controlUses: controlUses !== undefined ? Number(controlUses) : undefined,
       userId: req.user.id,
@@ -1681,6 +1763,7 @@ export const failRunByCalibration = async (
       notes,
       autoCloneNewRun,
       allowExpiredOverride,
+      allowOverYield,
     } = req.body;
 
     if (!unitId || totalWellsWasted === undefined) {
@@ -1705,6 +1788,7 @@ export const failRunByCalibration = async (
       notes: notes ? String(notes) : null,
       autoCloneNewRun: autoCloneNewRun !== undefined ? Boolean(autoCloneNewRun) : true,
       allowExpiredOverride: Boolean(allowExpiredOverride),
+      allowOverYield: Boolean(allowOverYield),
       userId: req.user.id,
       userRoles: req.user.roles ?? [],
     });

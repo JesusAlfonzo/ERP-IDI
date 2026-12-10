@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { prisma } from '../config/prisma.js';
 import { DashboardService } from './dashboard.service.js';
 import { RealtimeService } from './realtime.service.js';
@@ -6,8 +7,15 @@ import {
   RequestPriority,
   StockMovementType,
   BatchStatus,
+  Prisma,
 } from '@prisma/client';
 import { getCaracasTime } from './request-window.service.js';
+
+function createHttpError(message: string, statusCode: number): Error {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
 
 export interface DispatchBatchAllocationDTO {
   batchId: bigint;
@@ -262,7 +270,7 @@ export class RequestService {
     });
 
     if (!req) {
-      throw new Error('Solicitud no encontrada');
+      throw createHttpError('Solicitud no encontrada', 404);
     }
 
     return {
@@ -298,26 +306,9 @@ export class RequestService {
     }
 
     const currentYear = new Date().getFullYear();
-    const latest = await prisma.request.findFirst({
-      where: {
-        requestNumber: {
-          startsWith: `SOL-${currentYear}-`,
-        },
-      },
-      orderBy: { id: 'desc' },
-      select: { requestNumber: true },
-    });
-
-    let nextSeq = 1;
-    if (latest?.requestNumber) {
-      const parts = latest.requestNumber.split('-');
-      const lastPart = parts[parts.length - 1];
-      const parsed = lastPart ? parseInt(lastPart, 10) : NaN;
-      if (!isNaN(parsed)) {
-        nextSeq = parsed + 1;
-      }
-    }
-    const requestNumber = `SOL-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
+    const ts = Date.now().toString(36).toUpperCase();
+    const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const requestNumber = `SOL-${currentYear}-${ts}-${rand}`;
     const weeklyTokenCycle = getCaracasTime().isoWeeklyCycle;
 
     let departmentId = data.departmentId;
@@ -442,20 +433,22 @@ export class RequestService {
       });
 
       if (!request) {
-        throw new Error('Solicitud no encontrada');
+        throw createHttpError('Solicitud no encontrada', 404);
       }
 
       if (request.status !== RequestStatus.PENDIENTE) {
-        throw new Error(
-          'Solo se pueden modificar solicitudes en estado PENDIENTE antes de ser aprobadas'
+        throw createHttpError(
+          'Solo se pueden modificar solicitudes en estado PENDIENTE antes de ser aprobadas',
+          409
         );
       }
 
       const isWarehouse =
         userRoles.includes('ADMINISTRADOR') || userRoles.includes('ALMACENISTA');
       if (!isWarehouse && Number(request.userId) !== userId) {
-        throw new Error(
-          'No tienes autorización para editar una solicitud creada por otro usuario'
+        throw createHttpError(
+          'No tienes autorización para editar una solicitud creada por otro usuario',
+          403
         );
       }
 
@@ -547,54 +540,63 @@ export class RequestService {
         applicant: updated.user,
         items: updated.items.map(formatRequestItem),
       };
-    }).then((approved) => {
+    }).then((updatedRequest) => {
       void DashboardService.invalidateCache();
-      RealtimeService.notifyUser(approved.userId, {
-        type: 'SUCCESS',
-        title: `Solicitud #${approved.requestNumber} Aprobada`,
-        message:
-          'Tu solicitud fue autorizada y está lista para despacho en almacén.',
-        link: `/requests/${approved.id}`,
-      });
-      return approved;
+      return updatedRequest;
     });
   }
 
   static async approveRequest(data: ApproveRequestDTO) {
     return prisma.$transaction(async (tx) => {
+      // Bloqueo pesimista sobre la solicitud para serializar aprobaciones/rechazos concurrentes
+      await tx.$queryRaw`SELECT id FROM requests WHERE id = ${data.requestId} FOR UPDATE`;
+
       const request = await tx.request.findUnique({
         where: { id: data.requestId },
         include: { items: true },
       });
 
       if (!request) {
-        throw new Error('Solicitud no encontrada');
+        throw createHttpError('Solicitud no encontrada', 404);
       }
 
       if (request.status !== RequestStatus.PENDIENTE) {
-        throw new Error(
-          'Solo se pueden aprobar solicitudes en estado PENDIENTE'
+        throw createHttpError(
+          'Solo se pueden aprobar solicitudes en estado PENDIENTE',
+          409
         );
       }
+
+      let totalApproved = new Prisma.Decimal(0);
 
       for (const itemApproval of data.items) {
         const item = request.items.find((i) => i.id === itemApproval.itemId);
         if (!item) {
-          throw new Error(
-            `Ítem con ID ${itemApproval.itemId} no existe en la solicitud`
+          throw createHttpError(
+            `Ítem con ID ${itemApproval.itemId} no existe en la solicitud`,
+            400
           );
         }
 
-        const approvedQty =
-          itemApproval.quantityApproved !== undefined &&
-          itemApproval.quantityApproved !== null &&
-          !Number.isNaN(Number(itemApproval.quantityApproved))
-            ? Number(itemApproval.quantityApproved)
-            : Number(item.quantityRequested);
-
-        if (approvedQty < 0) {
-          throw new Error('La cantidad aprobada no puede ser negativa');
+        const approvedQtyNum = Number(itemApproval.quantityApproved);
+        if (!Number.isFinite(approvedQtyNum) || approvedQtyNum < 0) {
+          throw createHttpError(
+            'La cantidad aprobada debe ser un número mayor o igual a 0',
+            400
+          );
         }
+
+        const approvedQty = new Prisma.Decimal(approvedQtyNum.toFixed(2));
+        const requestedQty = new Prisma.Decimal(item.quantityRequested);
+
+        if (approvedQty.gt(requestedQty)) {
+          throw createHttpError(
+            `La cantidad aprobada (${approvedQty.toNumber()}) no puede superar la cantidad solicitada (${requestedQty.toNumber()})`,
+            400
+          );
+        }
+
+        totalApproved = totalApproved.add(approvedQty);
 
         await tx.requestItem.update({
           where: { id: item.id },
@@ -602,6 +604,13 @@ export class RequestService {
             quantityApproved: approvedQty,
           },
         });
+      }
+
+      if (totalApproved.lte(0)) {
+        throw createHttpError(
+          'Debe aprobar al menos un ítem con cantidad mayor a 0',
+          400
+        );
       }
 
       const updated = await tx.request.update({
@@ -652,48 +661,53 @@ export class RequestService {
   }
 
   static async rejectRequest(id: bigint, rejectedById: number, notes?: string) {
-    const request = await prisma.request.findUnique({ where: { id } });
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM requests WHERE id = ${id} FOR UPDATE`;
 
-    if (!request) {
-      throw new Error('Solicitud no encontrada');
-    }
+      const request = await tx.request.findUnique({ where: { id } });
 
-    if (request.status !== RequestStatus.PENDIENTE) {
-      throw new Error(
-        'Solo se pueden rechazar solicitudes en estado PENDIENTE'
-      );
-    }
+      if (!request) {
+        throw createHttpError('Solicitud no encontrada', 404);
+      }
 
-    const updated = await prisma.request.update({
-      where: { id },
-      data: {
-        status: RequestStatus.RECHAZADA,
-        approvedById: rejectedById,
-        approvedAt: new Date(),
-        notes: notes
-          ? `${request.notes ? request.notes + ' | ' : ''}Rechazo: ${notes}`
-          : request.notes,
-      },
-      include: {
-        items: {
-          include: {
-            product: {
-              include: { baseUnit: true },
+      if (request.status !== RequestStatus.PENDIENTE) {
+        throw createHttpError(
+          'Solo se pueden rechazar solicitudes en estado PENDIENTE',
+          409
+        );
+      }
+
+      return tx.request.update({
+        where: { id },
+        data: {
+          status: RequestStatus.RECHAZADA,
+          approvedById: rejectedById,
+          approvedAt: new Date(),
+          notes: notes
+            ? `${request.notes ? request.notes + ' | ' : ''}Rechazo: ${notes}`
+            : request.notes,
+        },
+        include: {
+          items: {
+            include: {
+              product: {
+                include: { baseUnit: true },
+              },
             },
           },
-        },
-        user: {
-          select: {
-            id: true,
-            fullName: true,
-            username: true,
-            department: true,
+          user: {
+            select: {
+              id: true,
+              fullName: true,
+              username: true,
+              department: true,
+            },
+          },
+          approvedBy: {
+            select: { id: true, fullName: true, username: true },
           },
         },
-        approvedBy: {
-          select: { id: true, fullName: true, username: true },
-        },
-      },
+      });
     });
 
     void DashboardService.invalidateCache();
@@ -718,7 +732,10 @@ export class RequestService {
     }
 
     return prisma.$transaction(async (tx) => {
-      // 1. Validar la solicitud
+      // 1. Bloqueo pesimista sobre la solicitud para evitar doble despacho concurrente
+      await tx.$queryRaw`SELECT id FROM requests WHERE id = ${data.requestId} FOR UPDATE`;
+
+      // Validar la solicitud
       const request = await tx.request.findUnique({
         where: { id: data.requestId },
         include: {
@@ -733,7 +750,7 @@ export class RequestService {
       });
 
       if (!request) {
-        throw new Error('Solicitud no encontrada');
+        throw createHttpError('Solicitud no encontrada', 404);
       }
 
       // VALIDACIÓN ESTRICTA: Solo APROBADA o DESPACHADA_PARCIAL. PENDIENTE está PROHIBIDA.
@@ -766,10 +783,24 @@ export class RequestService {
         );
       }
 
-      // 2. Generar correlativo del movimiento de salida para Kardex
-      const count = await tx.stockMovement.count();
+      // 2. Bloqueo pesimista ordenado (SELECT ... FOR UPDATE) sobre todos los lotes asignados
+      const uniqueBatchIds = Array.from(
+        new Set(
+          validItemsToDispatch.flatMap((it) =>
+            it.allocations.map((a) => a.batchId)
+          )
+        )
+      ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      if (uniqueBatchIds.length > 0) {
+        await tx.$queryRaw`SELECT id FROM stock_batches WHERE id IN (${Prisma.join(uniqueBatchIds)}) ORDER BY id ASC FOR UPDATE`;
+      }
+
+      // 3. Generar correlativo único del movimiento de salida para Kardex (sin colisión bajo concurrencia)
       const currentYear = new Date().getFullYear();
-      const refNumber = `MOV-DESP-${currentYear}-${String(count + 1).padStart(4, '0')}`;
+      const ts = Date.now().toString(36).toUpperCase();
+      const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const refNumber = `MOV-DESP-${currentYear}-${ts}-${rand}`;
 
       const movement = await tx.stockMovement.create({
         data: {
@@ -824,19 +855,49 @@ export class RequestService {
             );
           }
 
-          if (Number(batch.currentQuantity) < alloc.quantity) {
-            throw new Error(
-              `Stock insuficiente en lote ${batch.lotNumber}. Disponible: ${batch.currentQuantity}, requerido: ${alloc.quantity}`
+          if (batch.status !== BatchStatus.DISPONIBLE) {
+            throw createHttpError(
+              `El lote ${batch.lotNumber} no está disponible para despacho (estado actual: ${batch.status})`,
+              409
             );
           }
 
-          // Descontar del lote físico
-          const remainingStock = Number(batch.currentQuantity) - alloc.quantity;
+          if (batch.expirationDate) {
+            const now = new Date();
+            const todayUtc = Date.UTC(
+              now.getUTCFullYear(),
+              now.getUTCMonth(),
+              now.getUTCDate()
+            );
+            const expUtc = Date.UTC(
+              batch.expirationDate.getUTCFullYear(),
+              batch.expirationDate.getUTCMonth(),
+              batch.expirationDate.getUTCDate()
+            );
+            if (expUtc < todayUtc) {
+              throw createHttpError(
+                `El lote ${batch.lotNumber} está vencido y no puede ser despachado`,
+                409
+              );
+            }
+          }
+
+          const currentQty = new Prisma.Decimal(batch.currentQuantity);
+          const allocQty = new Prisma.Decimal(alloc.quantity.toFixed(2));
+
+          if (currentQty.lt(allocQty)) {
+            throw new Error(
+              `Stock insuficiente en lote ${batch.lotNumber}. Disponible: ${currentQty.toNumber()}, requerido: ${allocQty.toNumber()}`
+            );
+          }
+
+          // Descontar del lote físico con aritmética Decimal exacta
+          const remainingStock = currentQty.sub(allocQty);
           await tx.stockBatch.update({
             where: { id: batch.id },
             data: {
               currentQuantity: remainingStock,
-              status: remainingStock === 0 ? BatchStatus.AGOTADO : batch.status,
+              status: remainingStock.isZero() ? BatchStatus.AGOTADO : batch.status,
             },
           });
 
@@ -845,7 +906,7 @@ export class RequestService {
             data: {
               stockMovementId: movement.id,
               batchId: batch.id,
-              quantity: -alloc.quantity,
+              quantity: allocQty.neg(),
               unitCost: batch.costPrice,
             },
           });

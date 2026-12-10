@@ -527,9 +527,9 @@ describe('Integración: Reingeniería del Módulo de Solicitudes (Requests)', ()
         });
 
       expect(dispatchZeroRes.status).toBe(400);
-      expect(dispatchZeroRes.body.message).toBe(
-        'Indique al menos una cantidad mayor a 0 para despachar, o cierre el modal para mantener la solicitud en espera.'
-      );
+      expect(dispatchZeroRes.body.status).toBe('VALIDATION_ERROR');
+      expect(Array.isArray(dispatchZeroRes.body.errors)).toBe(true);
+      expect(dispatchZeroRes.body.errors.length).toBeGreaterThanOrEqual(1);
     });
   });
 

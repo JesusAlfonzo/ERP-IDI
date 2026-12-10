@@ -459,26 +459,19 @@ export const dispatchRequest = async (
           ? [{ batchId: it.batchId, quantity: it.dispatchedQuantity }]
           : [];
 
-      const allocations = rawAllocations
-        .filter((allocation: any) => {
-          const qty = Number(
-            allocation.quantity ?? allocation.dispatchedQuantity ?? 0
-          );
-          return allocation.batchId && qty > 0;
-        })
-        .map((allocation: any) => {
-          const batchId = Number(allocation.batchId);
-          const quantity = Number(
-            allocation.quantity ?? allocation.dispatchedQuantity
-          );
-          if (!Number.isSafeInteger(batchId) || batchId <= 0) {
-            throw new Error('batchId debe ser un entero positivo');
-          }
-          if (!Number.isFinite(quantity) || quantity <= 0) {
-            throw new Error('La cantidad a despachar debe ser mayor que 0');
-          }
-          return { batchId: BigInt(batchId), quantity };
-        });
+      const allocations = rawAllocations.map((allocation: any) => {
+        const batchId = Number(allocation.batchId);
+        const quantity = Number(
+          allocation.quantity ?? allocation.dispatchedQuantity
+        );
+        if (!Number.isSafeInteger(batchId) || batchId <= 0) {
+          throw new Error('batchId debe ser un entero positivo');
+        }
+        if (!Number.isFinite(quantity) || quantity <= 0) {
+          throw new Error('La cantidad a despachar debe ser mayor que 0');
+        }
+        return { batchId: BigInt(batchId), quantity };
+      });
 
       return { itemId: BigInt(itemId), allocations };
     });

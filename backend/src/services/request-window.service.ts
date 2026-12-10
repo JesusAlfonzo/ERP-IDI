@@ -196,12 +196,13 @@ export class RequestWindowService {
       message = 'Ventana cerrada - Abre el próximo Lunes a las 05:00 AM';
     }
 
-    const canCreate = !config.isSuspended;
+    const effectiveHasQuota = isPrivileged ? true : hasQuota;
+    const canCreate = isPrivileged || (isOpen && effectiveHasQuota);
 
     return {
-      isOpen: true,
+      isOpen,
       isSuspended: config.isSuspended,
-      hasQuota: true,
+      hasQuota: effectiveHasQuota,
       weeklyQuotaUsed,
       maxWeeklyRequests: config.maxWeeklyRequestsPerUser,
       currentCycle: caracasTime.isoWeeklyCycle,
@@ -225,12 +226,47 @@ export class RequestWindowService {
     roles: string[];
   }): Promise<{ cycle: string }> {
     const caracasTime = getCaracasTime();
+    const roles = user.roles ?? [];
+    const isPrivileged =
+      roles.includes('ADMINISTRADOR') || roles.includes('ALMACENISTA');
+
+    // Excepción total para Administración y Almacén (incluso si la ventana está suspendida o cerrada)
+    if (isPrivileged) {
+      return { cycle: caracasTime.isoWeeklyCycle };
+    }
+
     const config = await this.getConfig();
 
     if (config.isSuspended) {
-      throw new Error(
+      const err = new Error(
         'La ventana de recepción de solicitudes se encuentra suspendida temporalmente por administración.'
-      );
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!this.isWindowOpen(config, caracasTime)) {
+      const err = new Error(
+        'La ventana semanal de recepción de solicitudes se encuentra cerrada en este horario.'
+      ) as Error & { statusCode?: number };
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const weeklyQuotaUsed = await prisma.request.count({
+      where: {
+        userId: user.id,
+        weeklyTokenCycle: caracasTime.isoWeeklyCycle,
+        status: { not: RequestStatus.RECHAZADA },
+      },
+    });
+
+    if (weeklyQuotaUsed >= config.maxWeeklyRequestsPerUser) {
+      const err = new Error(
+        'Ya utilizaste tu cupo de solicitud correspondiente a esta semana.'
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
     }
 
     return { cycle: caracasTime.isoWeeklyCycle };

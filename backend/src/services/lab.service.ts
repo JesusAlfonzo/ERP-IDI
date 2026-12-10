@@ -3909,6 +3909,8 @@ export class LabService {
    */
   static async reconcileFridgeAudit(auditId: number, userId: number) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM fridge_physical_audits WHERE id = ${auditId} FOR UPDATE`;
+
       const audit = await tx.fridgePhysicalAudit.findUnique({
         where: { id: auditId },
         include: {
@@ -3930,83 +3932,123 @@ export class LabService {
         );
       }
 
-      for (const item of audit.items) {
-        if (
-          item.adjustmentStatus === FridgeAuditAdjustmentStatus.PENDING_ADJUSTMENT ||
-          item.adjustmentStatus === FridgeAuditAdjustmentStatus.FLAGGED_DISCREPANCY
+      const pendingItems = audit.items.filter(
+        (item) =>
+          item.adjustmentStatus ===
+            FridgeAuditAdjustmentStatus.PENDING_ADJUSTMENT ||
+          item.adjustmentStatus ===
+            FridgeAuditAdjustmentStatus.FLAGGED_DISCREPANCY
+      );
+
+      if (pendingItems.length === 0) {
+        throw createHttpError(
+          409,
+          `La auditoría #${audit.code} ya fue conciliada previamente o no tiene discrepancias pendientes`,
+          'CONFLICT'
+        );
+      }
+
+      // Bloquear en orden determinista todas las unidades involucradas
+      const sortedUnitIds = Array.from(
+        new Set(pendingItems.map((it) => it.labReagentUnitId))
+      ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      for (const uid of sortedUnitIds) {
+        await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${uid} FOR UPDATE`;
+      }
+
+      for (const item of pendingItems) {
+        const unit = await tx.labReagentUnit.findUnique({
+          where: { id: item.labReagentUnitId },
+          include: { product: true, batch: true },
+        });
+        if (!unit) {
+          throw createHttpError(
+            404,
+            `Unidad de reactivo #${item.labReagentUnitId} no encontrada`,
+            'NOT_FOUND'
+          );
+        }
+
+        const physicalRemainingUses = item.physicalRemainingUses;
+        const currentSystemUses = unit.remainingUses;
+        const variance = physicalRemainingUses - currentSystemUses;
+
+        let newStatus = unit.status;
+        if (physicalRemainingUses === 0) {
+          newStatus = LabUnitStatus.AGOTADO;
+        } else if (
+          unit.status === LabUnitStatus.AGOTADO &&
+          physicalRemainingUses > 0
         ) {
-          const unit = item.labReagentUnit;
-          const physicalRemainingUses = item.physicalRemainingUses;
-          const variance = item.variance;
+          newStatus = LabUnitStatus.EN_USO;
+        } else if (
+          unit.status === LabUnitStatus.SELLADO &&
+          physicalRemainingUses < unit.initialTheoreticalUses
+        ) {
+          newStatus = LabUnitStatus.EN_USO;
+        }
 
-          let newStatus = unit.status;
-          if (physicalRemainingUses === 0) {
-            newStatus = LabUnitStatus.AGOTADO;
-          } else if (unit.status === LabUnitStatus.AGOTADO && physicalRemainingUses > 0) {
-            newStatus = LabUnitStatus.EN_USO;
-          } else if (
-            unit.status === LabUnitStatus.SELLADO &&
-            physicalRemainingUses < unit.initialTheoreticalUses
-          ) {
-            newStatus = LabUnitStatus.EN_USO;
-          }
+        await tx.labReagentUnit.update({
+          where: { id: unit.id },
+          data: {
+            remainingUses: physicalRemainingUses,
+            currentVolume: physicalRemainingUses,
+            yieldVariance: { increment: variance },
+            status: newStatus,
+          },
+        });
 
-          await tx.labReagentUnit.update({
-            where: { id: unit.id },
+        if (variance !== 0) {
+          await tx.labStockMovement.create({
             data: {
-              remainingUses: physicalRemainingUses,
-              yieldVariance: { increment: variance },
-              status: newStatus,
+              labReagentUnitId: unit.id,
+              movementType:
+                variance < 0
+                  ? LabMovementType.DESCARTE
+                  : LabMovementType.CONSUMO_PRUEBAS,
+              amountUsed: Math.abs(variance),
+              fromFridgeId: unit.fridgeId,
+              reason: `Conciliación de arqueo físico #${audit.code}: Ajuste por ${
+                variance < 0 ? 'merma' : 'sobrante'
+              } de ${Math.abs(variance)} usos`,
+              executedById: userId,
             },
           });
 
-          if (variance !== 0) {
-            await tx.labStockMovement.create({
-              data: {
-                labReagentUnitId: unit.id,
-                movementType:
-                  variance < 0
-                    ? LabMovementType.DESCARTE
-                    : LabMovementType.CONSUMO_PRUEBAS,
-                amountUsed: Math.abs(variance),
-                fromFridgeId: unit.fridgeId,
-                reason: `Conciliación de arqueo físico #${audit.code}: Ajuste por ${
-                  variance < 0 ? 'merma' : 'sobrante'
-                } de ${Math.abs(variance)} usos`,
-                executedById: userId,
-              },
-            });
+          const costImpact =
+            Math.abs(variance) * Number(unit.unitCostPerUse || 0);
+          const concept =
+            variance < 0
+              ? ConsumptionConcept.YIELD_DEFICIT
+              : ConsumptionConcept.YIELD_SURPLUS;
 
-            const costImpact = Math.abs(variance) * Number(unit.unitCostPerUse || 0);
-            const concept =
-              variance < 0
-                ? ConsumptionConcept.YIELD_DEFICIT
-                : ConsumptionConcept.YIELD_SURPLUS;
-
-            await tx.labConsumptionAuditLog.create({
-              data: {
-                userId,
-                concept,
-                labReagentUnitId: unit.id,
-                labAreaId: unit.assignedLabAreaId ?? null,
-                usesCount: Math.abs(variance),
-                costImpact: new Prisma.Decimal(costImpact.toFixed(4)),
-                notes:
-                  item.notes?.trim() ||
-                  (variance < 0
-                    ? `Déficit de ${Math.abs(variance)} usos detectado en arqueo ${audit.code}`
-                    : `Sobrante de +${variance} usos detectado en arqueo ${audit.code}`),
-              },
-            });
-          }
-
-          await tx.fridgePhysicalAuditItem.update({
-            where: { id: item.id },
+          await tx.labConsumptionAuditLog.create({
             data: {
-              adjustmentStatus: FridgeAuditAdjustmentStatus.ADJUSTED_AND_RECONCILED,
+              userId,
+              concept,
+              labReagentUnitId: unit.id,
+              labAreaId: unit.assignedLabAreaId ?? null,
+              usesCount: Math.abs(variance),
+              costImpact: new Prisma.Decimal(costImpact.toFixed(4)),
+              notes:
+                item.notes?.trim() ||
+                (variance < 0
+                  ? `Déficit de ${Math.abs(variance)} usos detectado en arqueo ${audit.code}`
+                  : `Sobrante de +${variance} usos detectado en arqueo ${audit.code}`),
             },
           });
         }
+
+        await tx.fridgePhysicalAuditItem.update({
+          where: { id: item.id },
+          data: {
+            systemRemainingUses: currentSystemUses,
+            variance,
+            adjustmentStatus:
+              FridgeAuditAdjustmentStatus.ADJUSTED_AND_RECONCILED,
+          },
+        });
       }
 
       return tx.fridgePhysicalAudit.findUnique({

@@ -7,6 +7,16 @@ import {
 } from '../controllers/fridge-audit.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import {
+  validateParams,
+  validateQuery,
+  validateRequest,
+} from '../middlewares/validate.middleware.js';
+import {
+  CreateFridgeAuditSchema,
+  FridgeAuditIdParamSchema,
+  ListFridgeAuditsQuerySchema,
+} from '../schemas/fridge-audit.schema.js';
 
 const router: Router = Router();
 
@@ -20,6 +30,7 @@ router.post(
     'COORDINADOR_LABORATORIO',
     'COORDINADOR',
   ]),
+  validateRequest(CreateFridgeAuditSchema),
   createFridgeAudit
 );
 
@@ -33,6 +44,7 @@ router.get(
     'BIOANALISTA',
     'ADMINISTRACION',
   ]),
+  validateQuery(ListFridgeAuditsQuerySchema),
   listFridgeAudits
 );
 
@@ -46,6 +58,7 @@ router.get(
     'BIOANALISTA',
     'ADMINISTRACION',
   ]),
+  validateParams(FridgeAuditIdParamSchema),
   getFridgeAuditById
 );
 
@@ -57,6 +70,7 @@ router.post(
     'COORDINADOR_LABORATORIO',
     'COORDINADOR',
   ]),
+  validateParams(FridgeAuditIdParamSchema),
   reconcileFridgeAudit
 );
 

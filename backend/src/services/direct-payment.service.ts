@@ -14,6 +14,32 @@ import {
   normalizeAndValidatePhone,
   normalizeAndValidateRif,
 } from '../utils/venezuela-formatters.js';
+import {
+  parseEndDateUtc,
+  parseStartDateUtc,
+} from '../schemas/direct-payment.schema.js';
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
+
+function toDecimal2(value: Prisma.Decimal | number | string): Prisma.Decimal {
+  return new Prisma.Decimal(value).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+}
+
+function toDecimal4(value: Prisma.Decimal | number | string): Prisma.Decimal {
+  return new Prisma.Decimal(value).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
+}
 
 export interface InlineNewServiceSupplierDTO {
   rifOrId: string;
@@ -28,19 +54,19 @@ export interface InlineNewServiceSupplierDTO {
 
 export interface CreateDirectPaymentDTO {
   concept: string;
-  beneficiary?: string;
+  beneficiary?: string | null;
   supplierId?: number | null;
   newSupplier?: InlineNewServiceSupplierDTO | null;
   departmentId?: number | null;
   estimatedDate?: Date | null;
   supportUrl?: string | null;
-  method?: string; // 'TRANSFERENCIA', 'PAGO_MOVIL', 'EFECTIVO', 'ZELLE'
+  method?: string;
   sourceAccountId?: number | null;
   destinationAccount?: string | null;
   referenceNumber?: string | null;
   paymentDate?: Date;
   amountPaid: number;
-  transactionCurrency?: string; // 'USD', 'VED', 'EUR'
+  transactionCurrency?: string;
   exchangeRate?: number | null;
   notes?: string | null;
   receiptImageUrl?: string | null;
@@ -114,20 +140,75 @@ const DIRECT_PAYMENT_INCLUDE = {
   },
 };
 
+function parseStrictCurrency(rawCurrency?: string): 'USD' | 'VED' | 'EUR' {
+  const code = (rawCurrency || 'USD').trim().toUpperCase();
+  if (code === 'USD') return 'USD';
+  if (code === 'VES' || code === 'VED') return 'VED';
+  if (code === 'EUR') return 'EUR';
+  throw createHttpError(
+    400,
+    `Moneda inválida (${code}). Valores permitidos: USD, VED, VES, EUR.`,
+    'VALIDATION_ERROR'
+  );
+}
+
 async function computeExchangeAndUsd(
+  tx: Prisma.TransactionClient,
   amount: number,
   rawCurrency?: string,
   rawRate?: number | null
-): Promise<{ txCurrency: string; effectiveRate: number; equivalentAmountUsd: number }> {
-  let txCurrency = (rawCurrency || 'USD').toUpperCase();
-  if (txCurrency === 'VES') txCurrency = 'VED';
+): Promise<{
+  txCurrency: 'USD' | 'VED' | 'EUR';
+  effectiveRate: Prisma.Decimal;
+  equivalentAmountUsd: Prisma.Decimal;
+}> {
+  const txCurrency = parseStrictCurrency(rawCurrency);
+  const amountDec = toDecimal2(amount);
 
-  let effectiveRate =
-    rawRate != null && Number(rawRate) > 0 ? Number(rawRate) : null;
+  if (amountDec.lte(0)) {
+    throw createHttpError(
+      400,
+      'El monto del servicio debe ser mayor a 0',
+      'VALIDATION_ERROR'
+    );
+  }
 
-  if (!effectiveRate) {
-    if (txCurrency === 'VED') {
-      const vesCurrency = await prisma.currency.findFirst({
+  if (rawRate !== undefined && rawRate !== null) {
+    const parsedRate = Number(rawRate);
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+      throw createHttpError(
+        400,
+        'La tasa de cambio debe ser un número finito mayor a 0',
+        'VALIDATION_ERROR'
+      );
+    }
+  }
+
+  if (txCurrency === 'USD') {
+    if (
+      rawRate !== undefined &&
+      rawRate !== null &&
+      Math.abs(Number(rawRate) - 1) > 1e-6
+    ) {
+      throw createHttpError(
+        400,
+        'Para transacciones en USD, la tasa de cambio debe ser 1 o omitirse',
+        'VALIDATION_ERROR'
+      );
+    }
+    return {
+      txCurrency: 'USD',
+      effectiveRate: toDecimal4(1),
+      equivalentAmountUsd: amountDec,
+    };
+  }
+
+  if (txCurrency === 'VED') {
+    let effectiveRate: Prisma.Decimal;
+    if (rawRate !== undefined && rawRate !== null) {
+      effectiveRate = toDecimal4(rawRate);
+    } else {
+      const vesCurrency = await tx.currency.findFirst({
         where: { code: { in: ['VES', 'VED'] } },
         include: {
           exchanges: {
@@ -136,33 +217,27 @@ async function computeExchangeAndUsd(
           },
         },
       });
-      effectiveRate = vesCurrency?.exchanges[0]?.rate
-        ? Number(vesCurrency.exchanges[0].rate)
-        : 75.0;
-    } else if (txCurrency === 'EUR') {
-      const eurCurrency = await prisma.currency.findFirst({
-        where: { code: 'EUR' },
-        include: {
-          exchanges: {
-            orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
-            take: 1,
-          },
-        },
-      });
-      effectiveRate = eurCurrency?.exchanges[0]?.rate
-        ? Number(eurCurrency.exchanges[0].rate)
-        : 81.5;
-    } else {
-      effectiveRate = 1.0;
+      const dbRate = vesCurrency?.exchanges[0]?.rate;
+      if (!dbRate || new Prisma.Decimal(dbRate).lte(0)) {
+        throw createHttpError(
+          400,
+          'No existe una tasa de cambio vigente registrada para Bolívares (VES/VED). Registre la tasa BCV o suministre una tasa válida.'
+        );
+      }
+      effectiveRate = toDecimal4(dbRate);
     }
+
+    const equivalentAmountUsd = toDecimal2(amountDec.div(effectiveRate));
+    return { txCurrency: 'VED', effectiveRate, equivalentAmountUsd };
   }
 
-  let equivalentAmountUsd = amount;
-  if (txCurrency === 'VED') {
-    equivalentAmountUsd = effectiveRate > 0 ? amount / effectiveRate : amount;
-  } else if (txCurrency === 'EUR') {
-    const vesCurrency = await prisma.currency.findFirst({
-      where: { code: { in: ['VES', 'VED'] } },
+  // txCurrency === 'EUR'
+  let effectiveRate: Prisma.Decimal;
+  if (rawRate !== undefined && rawRate !== null) {
+    effectiveRate = toDecimal4(rawRate);
+  } else {
+    const eurCurrency = await tx.currency.findFirst({
+      where: { code: 'EUR' },
       include: {
         exchanges: {
           orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
@@ -170,14 +245,106 @@ async function computeExchangeAndUsd(
         },
       },
     });
-    const bcvUsd = vesCurrency?.exchanges[0]?.rate
-      ? Number(vesCurrency.exchanges[0].rate)
-      : 75.0;
-    equivalentAmountUsd = bcvUsd > 0 ? (amount * effectiveRate) / bcvUsd : amount;
+    const dbRate = eurCurrency?.exchanges[0]?.rate;
+    if (!dbRate || new Prisma.Decimal(dbRate).lte(0)) {
+      throw createHttpError(
+        400,
+        'No existe una tasa de cambio vigente registrada para Euros (EUR). Registre la tasa BCV o suministre una tasa válida.'
+      );
+    }
+    effectiveRate = toDecimal4(dbRate);
   }
 
-  equivalentAmountUsd = Math.round(equivalentAmountUsd * 100) / 100;
-  return { txCurrency, effectiveRate, equivalentAmountUsd };
+  const vesCurrency = await tx.currency.findFirst({
+    where: { code: { in: ['VES', 'VED'] } },
+    include: {
+      exchanges: {
+        orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
+        take: 1,
+      },
+    },
+  });
+  const bcvUsdRate = vesCurrency?.exchanges[0]?.rate;
+  if (!bcvUsdRate || new Prisma.Decimal(bcvUsdRate).lte(0)) {
+    throw createHttpError(
+      400,
+      'No existe una tasa de cambio vigente USD/VES para calcular el equivalente en USD de un pago en EUR.'
+    );
+  }
+
+  const bcvUsd = toDecimal4(bcvUsdRate);
+  const equivalentAmountUsd = toDecimal2(amountDec.mul(effectiveRate).div(bcvUsd));
+  return { txCurrency: 'EUR', effectiveRate, equivalentAmountUsd };
+}
+
+async function resolveAndValidateBankAccount(
+  tx: Prisma.TransactionClient,
+  sourceAccountId: number,
+  txCurrency: 'USD' | 'VED' | 'EUR'
+) {
+  const acc = await tx.bankAccount.findUnique({
+    where: { id: Number(sourceAccountId) },
+  });
+  if (!acc) {
+    throw createHttpError(
+      404,
+      'La cuenta bancaria de origen seleccionada no existe',
+      'NOT_FOUND'
+    );
+  }
+  if (!acc.isActive) {
+    throw createHttpError(
+      400,
+      `La cuenta bancaria "${acc.bankName}" se encuentra inactiva y no puede utilizarse para pagos.`
+    );
+  }
+  const accountCurrency = normalizeCurrency(acc.currency);
+  if (accountCurrency !== txCurrency) {
+    throw createHttpError(
+      400,
+      `La moneda de la cuenta bancaria (${accountCurrency}) no coincide con la moneda del pago (${txCurrency}).`
+    );
+  }
+  return acc;
+}
+
+async function assertUniqueBankReference(
+  tx: Prisma.TransactionClient,
+  sourceAccountId: number | null,
+  referenceNumber: string | null | undefined,
+  excludeDirectPaymentId?: bigint
+): Promise<void> {
+  if (!sourceAccountId || !referenceNumber || referenceNumber.trim() === '') {
+    return;
+  }
+  const cleanRef = referenceNumber.trim();
+  const lockKey = `${sourceAccountId}:${cleanRef.toUpperCase()}`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(730101, hashtext(${lockKey}))`;
+
+  const duplicate = await tx.directPayment.findFirst({
+    where: {
+      sourceAccountId,
+      status: ServiceOrderStatus.PAGADA,
+      referenceNumber: { equals: cleanRef, mode: 'insensitive' },
+      ...(excludeDirectPaymentId ? { id: { not: excludeDirectPaymentId } } : {}),
+    },
+    select: { id: true, serviceOrderNumber: true, referenceNumber: true },
+  });
+
+  if (duplicate) {
+    throw createHttpError(
+      409,
+      `Ya existe un pago directo liquidado (${duplicate.serviceOrderNumber || `#${duplicate.id}`}) con el número de referencia "${cleanRef}" en la misma cuenta bancaria.`,
+      'CONFLICT'
+    );
+  }
+}
+
+async function lockDirectPaymentRow(
+  tx: Prisma.TransactionClient,
+  id: bigint
+): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM direct_payments WHERE id = ${id} FOR UPDATE`;
 }
 
 export class DirectPaymentService {
@@ -238,12 +405,16 @@ export class DirectPaymentService {
     if (filters?.startDate || filters?.endDate) {
       const dateFilter: Record<string, Date> = {};
       if (filters.startDate) {
-        dateFilter.gte = new Date(filters.startDate);
+        dateFilter.gte =
+          filters.startDate instanceof Date
+            ? filters.startDate
+            : parseStartDateUtc(filters.startDate);
       }
       if (filters.endDate) {
-        const end = new Date(filters.endDate);
-        end.setHours(23, 59, 59, 999);
-        dateFilter.lte = end;
+        dateFilter.lte =
+          filters.endDate instanceof Date
+            ? filters.endDate
+            : parseEndDateUtc(filters.endDate);
       }
       where.createdAt = dateFilter;
     }
@@ -267,11 +438,15 @@ export class DirectPaymentService {
 
   /**
    * Etapa 1: Crear una nueva Orden de Servicio (inicia en BORRADOR)
-   * Mantiene soporte para `immediateSettlement: true` en casos legados.
+   * Mantiene soporte para `immediateSettlement: true` (restringido por RBAC a Administración/Admin).
    */
   static async createDirectPayment(data: CreateDirectPaymentDTO) {
     if (!data.concept || data.concept.trim() === '') {
-      throw new Error('El concepto del servicio o egreso es obligatorio');
+      throw createHttpError(
+        400,
+        'El concepto del servicio o egreso es obligatorio',
+        'VALIDATION_ERROR'
+      );
     }
 
     let resolvedBeneficiary = (data.beneficiary || '').trim();
@@ -292,7 +467,17 @@ export class DirectPaymentService {
         where: { id: Number(data.supplierId) },
       });
       if (!supplier) {
-        throw new Error('El proveedor seleccionado no existe');
+        throw createHttpError(
+          404,
+          'El proveedor seleccionado no existe',
+          'NOT_FOUND'
+        );
+      }
+      if (!supplier.isActive) {
+        throw createHttpError(
+          400,
+          `El proveedor "${supplier.name}" se encuentra inactivo`
+        );
       }
       resolvedSupplierId = supplier.id;
       if (!resolvedBeneficiary) {
@@ -301,7 +486,8 @@ export class DirectPaymentService {
     } else if (data.newSupplier) {
       const ns = data.newSupplier;
       if (!ns.name || !ns.name.trim()) {
-        throw new Error(
+        throw createHttpError(
+          400,
           'La razón social o nombre del proveedor de servicio es obligatoria'
         );
       }
@@ -318,11 +504,11 @@ export class DirectPaymentService {
       });
 
       if (existing && !ns.promoteIfExists) {
-        const error: any = new Error(
-          `El RIF/ID ${cleanRif} ya pertenece al proveedor "${existing.name}" (${existing.supplierType}). Puede vincularlo directamente a esta orden.`
+        const error: any = createHttpError(
+          409,
+          `El RIF/ID ${cleanRif} ya pertenece al proveedor "${existing.name}" (${existing.supplierType}). Puede vincularlo directamente a esta orden.`,
+          'CONFLICT'
         );
-        error.statusCode = 409;
-        error.status = 'CONFLICT';
         error.existingSupplier = existing;
         throw error;
       }
@@ -340,7 +526,10 @@ export class DirectPaymentService {
       resolvedBeneficiary = `${existing ? existing.name : cleanName} (${cleanRif})`;
     } else {
       if (!resolvedBeneficiary) {
-        throw new Error('El beneficiario o proveedor del servicio es obligatorio');
+        throw createHttpError(
+          400,
+          'El beneficiario o proveedor del servicio es obligatorio'
+        );
       }
 
       const rifPattern = /[JVEGPCjvegpc]-?\d{6,9}(-?\d)?/i;
@@ -357,9 +546,16 @@ export class DirectPaymentService {
         });
 
         if (registeredSupplier) {
+          if (!registeredSupplier.isActive) {
+            throw createHttpError(
+              400,
+              `El proveedor "${registeredSupplier.name}" se encuentra inactivo`
+            );
+          }
           resolvedSupplierId = registeredSupplier.id;
         } else {
-          throw new Error(
+          throw createHttpError(
+            400,
             'Para beneficiarios o proveedores no registrados, es obligatorio suministrar el RIF o documento de identidad fiscal (ej. J-12345678-9, V-12345678, G-20000000-1).'
           );
         }
@@ -372,32 +568,55 @@ export class DirectPaymentService {
         where: { id: Number(data.departmentId) },
       });
       if (!dept) {
-        throw new Error('El departamento o área solicitante no existe');
+        throw createHttpError(
+          404,
+          'El departamento o área solicitante no existe',
+          'NOT_FOUND'
+        );
+      }
+      if (!dept.isActive) {
+        throw createHttpError(
+          400,
+          `El departamento "${dept.name}" se encuentra inactivo`
+        );
       }
       resolvedDepartmentId = dept.id;
     }
 
     const amount = Number(data.amountPaid);
-    if (isNaN(amount) || amount <= 0) {
-      throw new Error('El monto del servicio debe ser mayor a 0');
-    }
-
-    const { txCurrency, effectiveRate, equivalentAmountUsd } =
-      await computeExchangeAndUsd(amount, data.transactionCurrency, data.exchangeRate);
-
-    let sourceAccountId: number | null = null;
-    if (data.sourceAccountId) {
-      const acc = await prisma.bankAccount.findUnique({
-        where: { id: Number(data.sourceAccountId) },
-      });
-      if (acc) {
-        sourceAccountId = acc.id;
-      }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw createHttpError(
+        400,
+        'El monto del servicio debe ser mayor a 0',
+        'VALIDATION_ERROR'
+      );
     }
 
     const isImmediate = Boolean(data.immediateSettlement);
 
     return prisma.$transaction(async (tx) => {
+      const { txCurrency, effectiveRate, equivalentAmountUsd } =
+        await computeExchangeAndUsd(
+          tx,
+          amount,
+          data.transactionCurrency,
+          data.exchangeRate
+        );
+
+      let sourceAccountId: number | null = null;
+      if (data.sourceAccountId != null) {
+        const acc = await resolveAndValidateBankAccount(
+          tx,
+          Number(data.sourceAccountId),
+          txCurrency
+        );
+        sourceAccountId = acc.id;
+      }
+
+      if (isImmediate) {
+        await assertUniqueBankReference(tx, sourceAccountId, data.referenceNumber);
+      }
+
       if (validatedNewSupplier) {
         const existing = await tx.supplier.findUnique({
           where: { rifOrId: validatedNewSupplier.rifOrId },
@@ -445,6 +664,8 @@ export class DirectPaymentService {
         }
       }
 
+      // Serializar generación de correlativo OS-YYYY-XXXX
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(730100)`;
       const currentYear = new Date().getFullYear();
       const latest = await tx.directPayment.findFirst({
         where: { serviceOrderNumber: { startsWith: `OS-${currentYear}-` } },
@@ -458,6 +679,9 @@ export class DirectPaymentService {
         if (!Number.isNaN(lastSeq)) nextNum = lastSeq + 1;
       }
       const serviceOrderNumber = `OS-${currentYear}-${String(nextNum).padStart(4, '0')}`;
+
+      const amountDec = toDecimal2(amount);
+      const effectivePaymentDate = data.paymentDate ?? new Date();
 
       const record = await tx.directPayment.create({
         data: {
@@ -475,8 +699,8 @@ export class DirectPaymentService {
             ? data.destinationAccount.trim()
             : null,
           referenceNumber: data.referenceNumber ? data.referenceNumber.trim() : null,
-          paymentDate: data.paymentDate ?? new Date(),
-          amountPaid: amount,
+          paymentDate: effectivePaymentDate,
+          amountPaid: amountDec,
           transactionCurrency: txCurrency,
           exchangeRate: effectiveRate,
           equivalentAmountUsd,
@@ -497,10 +721,27 @@ export class DirectPaymentService {
           data: {
             referenceNumber: refCode,
             type: 'EGRESO_DIRECTO',
-            notes: `Egreso Directo (${record.serviceOrderNumber}): ${record.concept} | Beneficiario: ${record.beneficiary} | Monto: ${symbol} ${amount.toFixed(2)} ${txCurrency} (Eq. $${equivalentAmountUsd.toFixed(2)} USD) | Ref: ${record.referenceNumber || 'S/R'}`,
+            notes: `Egreso Directo (${record.serviceOrderNumber}): ${record.concept} | Beneficiario: ${record.beneficiary} | Monto: ${symbol} ${amountDec.toFixed(2)} ${txCurrency} (Eq. $${equivalentAmountUsd.toFixed(2)} USD) | Ref: ${record.referenceNumber || 'S/R'}`,
             createdById: data.registeredById,
           },
         });
+
+        if (sourceAccountId) {
+          await tx.bankAccountMovement.create({
+            data: {
+              bankAccountId: sourceAccountId,
+              movementDate: effectivePaymentDate,
+              type: 'EGRESO',
+              currency: txCurrency,
+              amount: amountDec,
+              exchangeRateValue: effectiveRate,
+              equivalentDebtAmount: equivalentAmountUsd,
+              referenceNumber: record.referenceNumber,
+              description: `Pago Directo (${record.serviceOrderNumber}): ${record.concept} | Beneficiario: ${record.beneficiary}`,
+              createdById: data.registeredById,
+            },
+          });
+        }
       }
 
       return record;
@@ -512,16 +753,18 @@ export class DirectPaymentService {
    */
   static async submitForApproval(id: bigint) {
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (
         existing.status !== ServiceOrderStatus.BORRADOR &&
         existing.status !== ServiceOrderStatus.RECHAZADA
       ) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden enviar a aprobación órdenes en estado BORRADOR o RECHAZADA. Estado actual: ${existing.status}.`
         );
       }
@@ -544,13 +787,15 @@ export class DirectPaymentService {
    */
   static async approveServiceOrder(id: bigint, userId: number, notes?: string) {
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (existing.status !== ServiceOrderStatus.EN_APROBACION) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden aprobar órdenes en estado EN_APROBACION. Estado actual: ${existing.status}.`
         );
       }
@@ -579,17 +824,23 @@ export class DirectPaymentService {
    */
   static async rejectServiceOrder(id: bigint, userId: number, reason: string) {
     if (!reason || reason.trim().length < 5) {
-      throw new Error('El motivo de rechazo es obligatorio y debe tener al menos 5 caracteres.');
+      throw createHttpError(
+        400,
+        'El motivo de rechazo es obligatorio y debe tener al menos 5 caracteres.',
+        'VALIDATION_ERROR'
+      );
     }
 
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (existing.status !== ServiceOrderStatus.EN_APROBACION) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se pueden rechazar órdenes en estado EN_APROBACION. Estado actual: ${existing.status}.`
         );
       }
@@ -613,16 +864,18 @@ export class DirectPaymentService {
    */
   static async generatePaymentOrder(id: bigint, userId: number, notes?: string) {
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({
         where: { id },
         include: { supplier: true },
       });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (existing.status !== ServiceOrderStatus.APROBADA) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Solo se puede generar Orden de Pago para órdenes en estado APROBADA. Estado actual: ${existing.status}.`
         );
       }
@@ -635,10 +888,7 @@ export class DirectPaymentService {
       });
 
       const debtCurrency = normalizeCurrency(existing.transactionCurrency);
-      const totalDebt = new Prisma.Decimal(existing.amountPaid).toDecimalPlaces(
-        2,
-        Prisma.Decimal.ROUND_HALF_UP
-      );
+      const totalDebt = toDecimal2(existing.amountPaid);
 
       // Crear la Orden de Pago unificada en Tesorería (lista para pagar)
       await tx.paymentOrder.create({
@@ -686,53 +936,84 @@ export class DirectPaymentService {
     payload: RegisterServicePaymentDTO
   ) {
     if (!payload.referenceNumber || payload.referenceNumber.trim() === '') {
-      throw new Error('El número de referencia o comprobante de pago es obligatorio');
+      throw createHttpError(
+        400,
+        'El número de referencia o comprobante de pago es obligatorio',
+        'VALIDATION_ERROR'
+      );
     }
 
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (existing.status !== ServiceOrderStatus.ORDEN_PAGO) {
-        throw new Error(
-          `Solo se puede registrar pago para órdenes en estado ORDEN_PAGO. Estado actual: ${existing.status}.`
+        throw createHttpError(
+          existing.status === ServiceOrderStatus.PAGADA ? 409 : 400,
+          `Solo se puede registrar pago para órdenes en estado ORDEN_PAGO. Estado actual: ${existing.status}.`,
+          existing.status === ServiceOrderStatus.PAGADA ? 'CONFLICT' : 'BAD_REQUEST'
         );
       }
 
-      const amount =
-        payload.amountPaid != null && Number(payload.amountPaid) > 0
-          ? Number(payload.amountPaid)
-          : Number(existing.amountPaid);
-
-      if (isNaN(amount) || amount <= 0) {
-        throw new Error('El monto pagado debe ser mayor a 0');
-      }
-
-      const { txCurrency, effectiveRate, equivalentAmountUsd } =
-        await computeExchangeAndUsd(
-          amount,
-          payload.transactionCurrency || existing.transactionCurrency,
-          payload.exchangeRate ?? Number(existing.exchangeRate)
-        );
-
-      let sourceAccountId: number | null = existing.sourceAccountId;
-      if (payload.sourceAccountId !== undefined) {
-        if (payload.sourceAccountId) {
-          const acc = await tx.bankAccount.findUnique({
-            where: { id: Number(payload.sourceAccountId) },
-          });
-          if (!acc) {
-            throw new Error('La cuenta bancaria de origen seleccionada no existe');
-          }
-          sourceAccountId = acc.id;
-        } else {
-          sourceAccountId = null;
+      if (payload.amountPaid !== undefined) {
+        const providedAmount = Number(payload.amountPaid);
+        if (!Number.isFinite(providedAmount) || providedAmount <= 0) {
+          throw createHttpError(
+            400,
+            'El monto pagado debe ser mayor a 0',
+            'VALIDATION_ERROR'
+          );
         }
       }
 
+      const amount =
+        payload.amountPaid !== undefined
+          ? Number(payload.amountPaid)
+          : Number(existing.amountPaid);
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw createHttpError(
+          400,
+          'El monto pagado debe ser mayor a 0',
+          'VALIDATION_ERROR'
+        );
+      }
+
+      const existingCurrency = parseStrictCurrency(existing.transactionCurrency);
+      const targetCurrency = parseStrictCurrency(
+        payload.transactionCurrency || existing.transactionCurrency
+      );
+
+      // Solo heredar tasa previa si la moneda no cambió; si cambió, resolver tasa vigente
+      const rateInput =
+        payload.exchangeRate !== undefined && payload.exchangeRate !== null
+          ? payload.exchangeRate
+          : targetCurrency === existingCurrency
+            ? Number(existing.exchangeRate)
+            : null;
+
+      const { txCurrency, effectiveRate, equivalentAmountUsd } =
+        await computeExchangeAndUsd(tx, amount, targetCurrency, rateInput);
+
+      let sourceAccountId: number | null = existing.sourceAccountId;
+      if (payload.sourceAccountId !== undefined) {
+        sourceAccountId = payload.sourceAccountId ? Number(payload.sourceAccountId) : null;
+      }
+
+      if (sourceAccountId != null) {
+        const acc = await resolveAndValidateBankAccount(tx, sourceAccountId, txCurrency);
+        sourceAccountId = acc.id;
+      }
+
+      await assertUniqueBankReference(tx, sourceAccountId, payload.referenceNumber, id);
+
       const method = (payload.method || existing.method || 'TRANSFERENCIA').toUpperCase();
+      const amountDec = toDecimal2(amount);
+      const effectivePaymentDate = payload.paymentDate ?? new Date();
+      const cleanRef = payload.referenceNumber.trim();
 
       const updated = await tx.directPayment.update({
         where: { id },
@@ -744,9 +1025,9 @@ export class DirectPaymentService {
             payload.destinationAccount !== undefined
               ? payload.destinationAccount?.trim() || null
               : existing.destinationAccount,
-          referenceNumber: payload.referenceNumber.trim(),
-          paymentDate: payload.paymentDate ?? new Date(),
-          amountPaid: amount,
+          referenceNumber: cleanRef,
+          paymentDate: effectivePaymentDate,
+          amountPaid: amountDec,
           transactionCurrency: txCurrency,
           exchangeRate: effectiveRate,
           equivalentAmountUsd,
@@ -793,10 +1074,28 @@ export class DirectPaymentService {
         data: {
           referenceNumber: refCode,
           type: 'EGRESO_DIRECTO',
-          notes: `Egreso Directo (${updated.serviceOrderNumber || `#${updated.id}`} / ${updated.paymentOrderNumber || 'OP'}): ${updated.concept} | Beneficiario: ${updated.beneficiary} | Monto: ${symbol} ${amount.toFixed(2)} ${txCurrency} (Eq. $${equivalentAmountUsd.toFixed(2)} USD) | Ref: ${updated.referenceNumber || 'S/R'}`,
+          notes: `Egreso Directo (${updated.serviceOrderNumber || `#${updated.id}`} / ${updated.paymentOrderNumber || 'OP'}): ${updated.concept} | Beneficiario: ${updated.beneficiary} | Monto: ${symbol} ${amountDec.toFixed(2)} ${txCurrency} (Eq. $${equivalentAmountUsd.toFixed(2)} USD) | Ref: ${cleanRef}`,
           createdById: userId,
         },
       });
+
+      // Asentar movimiento bancario atómico si se especificó cuenta de origen
+      if (sourceAccountId) {
+        await tx.bankAccountMovement.create({
+          data: {
+            bankAccountId: sourceAccountId,
+            movementDate: effectivePaymentDate,
+            type: 'EGRESO',
+            currency: txCurrency,
+            amount: amountDec,
+            exchangeRateValue: effectiveRate,
+            equivalentDebtAmount: equivalentAmountUsd,
+            referenceNumber: cleanRef,
+            description: `Pago de Orden de Servicio (${updated.serviceOrderNumber || `#${updated.id}`} / ${updated.paymentOrderNumber || 'OP'}): ${updated.concept} | Beneficiario: ${updated.beneficiary}`,
+            createdById: userId,
+          },
+        });
+      }
 
       return updated;
     });
@@ -807,16 +1106,18 @@ export class DirectPaymentService {
    */
   static async cancelServiceOrder(id: bigint, userId: number, reason?: string) {
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
       const existing = await tx.directPayment.findUnique({ where: { id } });
       if (!existing) {
-        throw new Error('Orden de servicio no encontrada');
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
       }
 
       if (
         existing.status === ServiceOrderStatus.PAGADA ||
         existing.status === ServiceOrderStatus.CANCELADA
       ) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `No se puede cancelar una orden de servicio en estado ${existing.status}.`
         );
       }
@@ -857,13 +1158,20 @@ export class DirectPaymentService {
   /**
    * Eliminar una orden de servicio / pago directo (Solo ADMINISTRADOR)
    */
-  static async deleteDirectPayment(id: bigint, deletedByUserId?: number, reason?: string) {
-    const existing = await prisma.directPayment.findUnique({ where: { id } });
-    if (!existing) {
-      throw new Error('Orden de servicio no encontrada');
-    }
-
+  static async deleteDirectPayment(
+    id: bigint,
+    deletedByUserId?: number,
+    reason?: string
+  ) {
     return prisma.$transaction(async (tx) => {
+      await lockDirectPaymentRow(tx, id);
+      const existing = await tx.directPayment.findUnique({ where: { id } });
+      if (!existing) {
+        throw createHttpError(404, 'Orden de servicio no encontrada', 'NOT_FOUND');
+      }
+
+      const actorUserId = deletedByUserId || existing.registeredById;
+
       if (existing.status === ServiceOrderStatus.PAGADA) {
         const symbol =
           existing.transactionCurrency === 'VED'
@@ -877,10 +1185,44 @@ export class DirectPaymentService {
             referenceNumber: `REV-EGR-${Date.now()}-${existing.id}`,
             type: 'EGRESO_DIRECTO',
             notes: `ANULACIÓN Y REVERSO de Orden de Servicio #${existing.serviceOrderNumber || existing.id} | Concepto: ${existing.concept} | Beneficiario: ${existing.beneficiary} | Monto Revertido: ${symbol} ${Number(existing.amountPaid).toFixed(2)} ${existing.transactionCurrency} (Eq. $${Number(existing.equivalentAmountUsd).toFixed(2)} USD) | Ref: ${existing.referenceNumber || 'S/R'}${reason ? ` | Motivo: ${reason.trim()}` : ''}`,
-            createdById: deletedByUserId || existing.registeredById,
+            createdById: actorUserId,
           },
         });
+
+        if (existing.sourceAccountId) {
+          await tx.bankAccountMovement.create({
+            data: {
+              bankAccountId: existing.sourceAccountId,
+              movementDate: new Date(),
+              type: 'REVERSO',
+              currency: existing.transactionCurrency,
+              amount: existing.amountPaid,
+              exchangeRateValue: existing.exchangeRate,
+              equivalentDebtAmount: existing.equivalentAmountUsd,
+              referenceNumber: existing.referenceNumber,
+              description: `REVERSO por eliminación de Orden de Servicio ${existing.serviceOrderNumber || `#${existing.id}`}: ${existing.concept} | Beneficiario: ${existing.beneficiary}${reason ? ` | Motivo: ${reason.trim()}` : ''}`,
+              createdById: actorUserId,
+            },
+          });
+        }
       }
+
+      // Desvincular PaymentOrders asociadas para evitar violación FK (P2003)
+      await tx.paymentOrder.updateMany({
+        where: { serviceOrderId: id },
+        data: {
+          serviceOrderId: null,
+          ...(existing.status === ServiceOrderStatus.PAGADA
+            ? {}
+            : {
+                status: PaymentOrderStatus.ANULADA,
+                rejectedById: actorUserId,
+                rejectedAt: new Date(),
+                rejectionReason:
+                  reason?.trim() || 'Orden de servicio eliminada por Administrador',
+              }),
+        },
+      });
 
       return tx.directPayment.delete({
         where: { id },

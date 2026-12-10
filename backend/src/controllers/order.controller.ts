@@ -10,6 +10,14 @@ const isWarehouseOrAdmin = (roles: string[] = []): boolean => {
   return roles.includes('ADMINISTRADOR') || roles.includes('ALMACENISTA');
 };
 
+const canReadOrders = (roles: string[] = []): boolean => {
+  return (
+    isPurchasingOrAdmin(roles) ||
+    isWarehouseOrAdmin(roles) ||
+    roles.includes('ADMINISTRACION')
+  );
+};
+
 export const getOrders = async (
   req: Request,
   res: Response,
@@ -17,7 +25,7 @@ export const getOrders = async (
 ): Promise<void> => {
   try {
     const userRoles = req.user?.roles ?? [];
-    if (!isPurchasingOrAdmin(userRoles) && !isWarehouseOrAdmin(userRoles)) {
+    if (!canReadOrders(userRoles)) {
       res.status(403).json({
         status: 'FORBIDDEN',
         message: 'No posee privilegios para consultar las órdenes de compra.',
@@ -54,7 +62,7 @@ export const getOrderById = async (
 ): Promise<void> => {
   try {
     const userRoles = req.user?.roles ?? [];
-    if (!isPurchasingOrAdmin(userRoles) && !isWarehouseOrAdmin(userRoles)) {
+    if (!canReadOrders(userRoles)) {
       res.status(403).json({
         status: 'FORBIDDEN',
         message:

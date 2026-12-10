@@ -1,12 +1,29 @@
+import crypto from 'node:crypto';
 import { prisma } from '../config/prisma.js';
 import {
   OrderStatus,
   PaymentStatus,
+  PurchaseRequisitionStatus,
   ReceptionStatus,
   BatchStatus,
   StockMovementType,
+  SupplierType,
   Prisma,
 } from '@prisma/client';
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
 
 export interface ReceiveOrderItemDTO {
   orderItemId: bigint;
@@ -178,7 +195,7 @@ export class OrderService {
     });
 
     if (!order) {
-      throw new Error('Orden de compra no encontrada');
+      throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
     }
 
     return order;
@@ -199,7 +216,26 @@ export class OrderService {
       where: { id: Number(data.supplierId) },
     });
     if (!supplier) {
-      throw new Error('El proveedor seleccionado no existe o no se encuentra activo');
+      throw createHttpError(
+        404,
+        'El proveedor seleccionado no existe',
+        'NOT_FOUND'
+      );
+    }
+
+    if (!supplier.isActive) {
+      throw createHttpError(
+        409,
+        'El proveedor seleccionado se encuentra inactivo y no puede utilizarse en órdenes de compra',
+        'CONFLICT'
+      );
+    }
+
+    if (supplier.supplierType === SupplierType.SERVICIOS) {
+      throw createHttpError(
+        400,
+        'El proveedor seleccionado es exclusivo de SERVICIOS y no puede utilizarse en órdenes de compra de inventario físico'
+      );
     }
 
     if (!data.items || data.items.length === 0) {
@@ -210,7 +246,7 @@ export class OrderService {
     if (currencyCode === 'VES') currencyCode = 'VED';
 
     let currency = null;
-    if (data.currencyId) {
+    if (data.currencyId !== undefined) {
       currency = await prisma.currency.findUnique({
         where: { id: data.currencyId },
         include: {
@@ -220,7 +256,14 @@ export class OrderService {
           },
         },
       });
-      if (currency && !currencyCode) {
+      if (!currency) {
+        throw createHttpError(
+          404,
+          `La moneda con ID ${data.currencyId} no existe`,
+          'NOT_FOUND'
+        );
+      }
+      if (!currencyCode) {
         currencyCode = currency.code === 'VES' ? 'VED' : currency.code;
       }
     }
@@ -240,10 +283,28 @@ export class OrderService {
           },
         },
       });
+      if (!currency) {
+        throw createHttpError(
+          404,
+          `La moneda "${currencyCode}" no existe en el sistema`,
+          'NOT_FOUND'
+        );
+      }
     }
 
     if (!currencyCode) {
       currencyCode = 'USD';
+    }
+
+    if (
+      data.exchangeRate !== undefined &&
+      (!Number.isFinite(Number(data.exchangeRate)) ||
+        Number(data.exchangeRate) <= 0)
+    ) {
+      throw createHttpError(
+        400,
+        'La tasa de cambio debe ser un número mayor a 0'
+      );
     }
 
     const resolvedCurrencyId =
@@ -303,17 +364,52 @@ export class OrderService {
     }[] = [];
 
     for (const item of data.items) {
+      if (
+        !Number.isFinite(item.quantityOrdered) ||
+        item.quantityOrdered <= 0
+      ) {
+        throw createHttpError(
+          400,
+          'La cantidad ordenada (quantityOrdered) debe ser mayor a 0'
+        );
+      }
+
+      if (!Number.isFinite(item.unitPrice) || item.unitPrice <= 0) {
+        throw createHttpError(
+          400,
+          'El precio unitario (unitPrice) debe ser mayor a 0'
+        );
+      }
+
       const product = await prisma.product.findUnique({
         where: { id: item.productId },
       });
 
       if (!product) {
-        throw new Error(`Producto con ID ${item.productId} no encontrado`);
+        throw createHttpError(
+          404,
+          `Producto con ID ${item.productId} no encontrado`,
+          'NOT_FOUND'
+        );
       }
 
       if (!product.isActive) {
-        throw new Error(
-          `El producto "${product.name}" está deshabilitado y no puede incluirse en nuevas órdenes de compra.`
+        throw createHttpError(
+          409,
+          `El producto "${product.name}" está deshabilitado y no puede incluirse en nuevas órdenes de compra.`,
+          'CONFLICT'
+        );
+      }
+
+      const unit = await prisma.unit.findUnique({
+        where: { id: item.unitId },
+        select: { id: true },
+      });
+      if (!unit) {
+        throw createHttpError(
+          404,
+          `La unidad de medida con ID ${item.unitId} no existe`,
+          'NOT_FOUND'
         );
       }
 
@@ -439,22 +535,49 @@ export class OrderService {
       items: data.items,
     });
 
-    const currentYear = new Date().getFullYear();
-    const latestOrder = await prisma.order.findFirst({
-      where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
-      orderBy: { orderNumber: 'desc' },
-    });
-
-    let nextSeq = 1;
-    if (latestOrder) {
-      const parts = latestOrder.orderNumber.split('-');
-      const seqStr = parts[2];
-      const seq = seqStr ? parseInt(seqStr, 10) : NaN;
-      if (!isNaN(seq)) nextSeq = seq + 1;
-    }
-    const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
-
     return prisma.$transaction(async (tx) => {
+      // Serializar la asignación de correlativo anual para evitar colisiones P2002
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001001)`;
+
+      const currentYear = new Date().getFullYear();
+      const latestOrder = await tx.order.findFirst({
+        where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
+        orderBy: { orderNumber: 'desc' },
+      });
+
+      let nextSeq = 1;
+      if (latestOrder) {
+        const parts = latestOrder.orderNumber.split('-');
+        const seqStr = parts[2];
+        const seq = seqStr ? parseInt(seqStr, 10) : NaN;
+        if (!isNaN(seq)) nextSeq = seq + 1;
+      }
+      const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
+
+      if (data.requisitionId) {
+        const req = await tx.purchaseRequisition.findUnique({
+          where: { id: data.requisitionId },
+          select: { id: true, status: true },
+        });
+        if (!req) {
+          throw createHttpError(
+            404,
+            `La requisición con ID ${data.requisitionId} no existe`,
+            'NOT_FOUND'
+          );
+        }
+        if (
+          req.status === PurchaseRequisitionStatus.ADJUDICADA ||
+          req.status === PurchaseRequisitionStatus.CANCELADA
+        ) {
+          throw createHttpError(
+            409,
+            `La requisición #${data.requisitionId} ya se encuentra en estado ${req.status} y no puede adjudicarse nuevamente`,
+            'CONFLICT'
+          );
+        }
+      }
+
       const createdOrder = await tx.order.create({
         data: {
           orderNumber,
@@ -529,16 +652,41 @@ export class OrderService {
   static async updateOrder(orderId: bigint, data: UpdateOrderDTO) {
     const existing = await prisma.order.findUnique({
       where: { id: orderId },
-      include: { items: true },
+      include: {
+        items: true,
+        _count: {
+          select: {
+            invoices: true,
+            payments: true,
+            paymentOrders: true,
+            stockMovements: true,
+          },
+        },
+      },
     });
 
     if (!existing) {
-      throw new Error('Orden de compra no encontrada');
+      throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
     }
 
     if (existing.status !== OrderStatus.BORRADOR) {
-      throw new Error(
-        `Solo se pueden modificar órdenes de compra en estado BORRADOR. La orden actual se encuentra en estado ${existing.status}.`
+      throw createHttpError(
+        409,
+        `Solo se pueden modificar órdenes de compra en estado BORRADOR. La orden actual se encuentra en estado ${existing.status}.`,
+        'CONFLICT'
+      );
+    }
+
+    if (
+      existing._count.invoices > 0 ||
+      existing._count.payments > 0 ||
+      existing._count.paymentOrders > 0 ||
+      existing._count.stockMovements > 0
+    ) {
+      throw createHttpError(
+        409,
+        'No se puede modificar una orden que ya posee recepciones, facturas, pagos u órdenes de pago asociadas',
+        'CONFLICT'
       );
     }
 
@@ -618,63 +766,74 @@ export class OrderService {
   }
 
   static async sendOrder(orderId: bigint) {
-    const order = await prisma.order.findUnique({
-      where: { id: orderId },
-    });
+    return prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ id: bigint }[]>`
+        SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
 
-    if (!order) {
-      throw new Error('Orden de compra no encontrada');
-    }
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+      });
 
-    if (order.status !== OrderStatus.BORRADOR) {
-      throw new Error(
-        `Solo se pueden enviar órdenes que se encuentren en estado BORRADOR. El estado actual es ${order.status}.`
-      );
-    }
+      if (!order) {
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
 
-    return prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status: OrderStatus.ENVIADA,
-      },
-      include: {
-        items: {
-          include: {
-            product: {
-              include: { baseUnit: true, purchaseUnit: true },
+      if (order.status !== OrderStatus.BORRADOR) {
+        throw createHttpError(
+          409,
+          `Solo se pueden enviar órdenes que se encuentren en estado BORRADOR. El estado actual es ${order.status}.`,
+          'CONFLICT'
+        );
+      }
+
+      return tx.order.update({
+        where: { id: orderId },
+        data: {
+          status: OrderStatus.ENVIADA,
+        },
+        include: {
+          items: {
+            include: {
+              product: {
+                include: { baseUnit: true, purchaseUnit: true },
+              },
+              unit: true,
             },
-            unit: true,
+          },
+          supplier: true,
+          currencyRel: true,
+          requisition: {
+            select: {
+              id: true,
+              requisitionNumber: true,
+              departmentSection: true,
+            },
+          },
+          payments: {
+            include: {
+              sourceAccount: true,
+            },
+            orderBy: { paymentDate: 'desc' },
+          },
+          paymentOrders: {
+            select: {
+              id: true,
+              paymentOrderNumber: true,
+              status: true,
+              debtCurrency: true,
+              totalDebtAmount: true,
+              paidAmount: true,
+              remainingBalance: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: 'desc' },
           },
         },
-        supplier: true,
-        currencyRel: true,
-        requisition: {
-          select: {
-            id: true,
-            requisitionNumber: true,
-            departmentSection: true,
-          },
-        },
-        payments: {
-          include: {
-            sourceAccount: true,
-          },
-          orderBy: { paymentDate: 'desc' },
-        },
-        paymentOrders: {
-          select: {
-            id: true,
-            paymentOrderNumber: true,
-            status: true,
-            debtCurrency: true,
-            totalDebtAmount: true,
-            paidAmount: true,
-            remainingBalance: true,
-            createdAt: true,
-          },
-          orderBy: { createdAt: 'desc' },
-        },
-      },
+      });
     });
   }
 
@@ -684,36 +843,123 @@ export class OrderService {
     }
 
     return prisma.$transaction(async (tx) => {
+      // Bloqueo pesimista de fila para evitar doble ingreso de stock/lotes en concurrencia
+      const locked = await tx.$queryRaw<{ id: bigint }[]>`
+        SELECT id FROM orders WHERE id = ${data.orderId} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw createHttpError(404, 'Orden no encontrada', 'NOT_FOUND');
+      }
+
       const order = await tx.order.findUnique({
         where: { id: data.orderId },
         include: { items: { include: { product: true } } },
       });
 
       if (!order) {
-        throw new Error('Orden no encontrada');
+        throw createHttpError(404, 'Orden no encontrada', 'NOT_FOUND');
       }
 
       if (order.status === OrderStatus.BORRADOR) {
-        throw new Error(
-          'La orden de compra se encuentra en estado BORRADOR. Debe marcarla como ENVIADA antes de recibir mercancía física.'
+        throw createHttpError(
+          409,
+          'La orden de compra se encuentra en estado BORRADOR. Debe marcarla como ENVIADA antes de recibir mercancía física.',
+          'CONFLICT'
         );
       }
 
-      if (!order) {
-        throw new Error('Orden no encontrada');
-      }
-
       if (order.status === OrderStatus.CANCELADA) {
-        throw new Error('No se puede recibir mercancía de una orden cancelada');
+        throw createHttpError(
+          409,
+          'No se puede recibir mercancía de una orden cancelada',
+          'CONFLICT'
+        );
       }
 
-      if (order.receptionStatus === ReceptionStatus.COMPLETO) {
-        throw new Error('Esta orden ya fue recibida en su totalidad');
+      if (
+        order.status === OrderStatus.COMPLETADA ||
+        order.receptionStatus === ReceptionStatus.COMPLETO
+      ) {
+        throw createHttpError(
+          409,
+          'Esta orden ya fue recibida en su totalidad',
+          'CONFLICT'
+        );
       }
 
-      const moveCount = await tx.stockMovement.count();
+      const now = new Date();
+      const todayUtc = Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate()
+      );
+
+      const seenOrderItemIds = new Set<string>();
+      const requestedLocationIds = new Set<number>();
+      for (const receivedItem of data.items) {
+        const key = receivedItem.orderItemId.toString();
+        if (seenOrderItemIds.has(key)) {
+          throw createHttpError(
+            400,
+            `El ítem de orden #${key} está duplicado en la misma recepción`
+          );
+        }
+        seenOrderItemIds.add(key);
+
+        if (
+          !Number.isFinite(receivedItem.quantityReceived) ||
+          receivedItem.quantityReceived <= 0
+        ) {
+          throw createHttpError(
+            400,
+            'La cantidad recibida (quantityReceived) debe ser mayor a 0'
+          );
+        }
+
+        if (!receivedItem.lotNumber || receivedItem.lotNumber.trim().length === 0) {
+          throw createHttpError(
+            400,
+            'El número de lote (lotNumber) es obligatorio y no puede estar vacío'
+          );
+        }
+
+        const expDate = receivedItem.expirationDate;
+        if (!(expDate instanceof Date) || Number.isNaN(expDate.getTime())) {
+          throw createHttpError(
+            400,
+            'La fecha de vencimiento (expirationDate) no es válida'
+          );
+        }
+
+        const expUtc = Date.UTC(
+          expDate.getUTCFullYear(),
+          expDate.getUTCMonth(),
+          expDate.getUTCDate()
+        );
+        if (expUtc < todayUtc) {
+          throw createHttpError(
+            400,
+            'No se puede recibir un lote con fecha de vencimiento ya pasada'
+          );
+        }
+
+        requestedLocationIds.add(receivedItem.locationId ?? 1);
+      }
+
+      const existingLocations = await tx.location.findMany({
+        where: { id: { in: Array.from(requestedLocationIds) } },
+        select: { id: true },
+      });
+      if (existingLocations.length !== requestedLocationIds.size) {
+        throw createHttpError(
+          404,
+          'Una o más ubicaciones destino especificadas no existen',
+          'NOT_FOUND'
+        );
+      }
+
       const currentYear = new Date().getFullYear();
-      const moveReference = `MOV-REC-${currentYear}-${String(moveCount + 1).padStart(4, '0')}`;
+      const moveReference = `MOV-REC-${currentYear}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
       const destinationLocationId = data.items[0]?.locationId ?? 1;
 
@@ -763,11 +1009,30 @@ export class OrderService {
             ? BatchStatus.EN_CUARENTENA
             : BatchStatus.DISPONIBLE;
 
+        const normalizedLot = receivedItem.lotNumber.trim().toUpperCase();
+        const existingBatch = await tx.stockBatch.findUnique({
+          where: {
+            productId_lotNumber_locationId: {
+              productId: orderItem.productId,
+              lotNumber: normalizedLot,
+              locationId: targetLocationId,
+            },
+          },
+          select: { id: true },
+        });
+        if (existingBatch) {
+          throw createHttpError(
+            409,
+            `Ya existe un lote "${normalizedLot}" para este producto en la ubicación seleccionada`,
+            'CONFLICT'
+          );
+        }
+
         const stockBatch = await tx.stockBatch.create({
           data: {
             productId: orderItem.productId,
             locationId: targetLocationId,
-            lotNumber: receivedItem.lotNumber.trim().toUpperCase(),
+            lotNumber: normalizedLot,
             currentQuantity: baseQuantityToAdd,
             costPrice: costPerBaseUnit,
             expirationDate: receivedItem.expirationDate,
@@ -788,9 +1053,9 @@ export class OrderService {
         await tx.orderItem.update({
           where: { id: orderItem.id },
           data: {
-            quantityReceived:
-              Number(orderItem.quantityReceived) +
-              receivedItem.quantityReceived,
+            quantityReceived: {
+              increment: receivedItem.quantityReceived,
+            },
           },
         });
       }

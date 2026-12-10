@@ -1,5 +1,65 @@
+import crypto from 'node:crypto';
 import { prisma } from '../config/prisma.js';
-import { PaymentMethod, PaymentStatus } from '@prisma/client';
+import { OrderStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
+
+const MAX_MONETARY_AMOUNT = 999_999_999_999_999.99;
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
+
+function normalizeCurrencyCode(code?: string | null): string {
+  const c = (code || 'USD').trim().toUpperCase();
+  return c === 'VES' ? 'VED' : c;
+}
+
+function convertToOrderCurrency(
+  amount: number,
+  txCurrency: string,
+  orderCurrency: string,
+  rate: number,
+  bcvUsd: number,
+  bcvEur: number
+): number {
+  if (txCurrency === orderCurrency) {
+    return amount;
+  }
+  if (orderCurrency === 'VED' && txCurrency === 'USD') {
+    const r = rate > 0 ? rate : bcvUsd;
+    return amount * r;
+  }
+  if (orderCurrency === 'USD' && txCurrency === 'VED') {
+    const r = rate > 0 ? rate : bcvUsd;
+    return r > 0 ? amount / r : amount;
+  }
+  if (orderCurrency === 'VED' && txCurrency === 'EUR') {
+    const r = rate > 0 ? rate : bcvEur;
+    return amount * r;
+  }
+  if (orderCurrency === 'EUR' && txCurrency === 'VED') {
+    const r = rate > 0 ? rate : bcvEur;
+    return r > 0 ? amount / r : amount;
+  }
+  if (orderCurrency === 'EUR' && txCurrency === 'USD') {
+    const usdRate = rate > 1 ? rate : bcvUsd;
+    return bcvEur > 0 ? (amount * usdRate) / bcvEur : amount;
+  }
+  if (orderCurrency === 'USD' && txCurrency === 'EUR') {
+    const eurRate = rate > 0 ? rate : bcvEur;
+    return bcvUsd > 0 ? (amount * eurRate) / bcvUsd : amount;
+  }
+  return amount;
+}
 
 export interface RegisterInvoiceDTO {
   orderId: bigint;
@@ -37,24 +97,117 @@ export class PurchaseFinanceService {
    * Registro de Factura Fiscal asociada a una Orden
    */
   static async registerInvoice(data: RegisterInvoiceDTO) {
-    const order = await prisma.order.findUnique({
-      where: { id: data.orderId },
-    });
-
-    if (!order) {
-      throw new Error('Orden de compra no encontrada');
+    const trimmedNumber = data.invoiceNumber?.trim() ?? '';
+    if (!trimmedNumber) {
+      throw createHttpError(400, 'El número de factura (invoiceNumber) es obligatorio');
     }
 
-    return prisma.orderInvoice.create({
-      data: {
-        orderId: data.orderId,
-        invoiceNumber: data.invoiceNumber.trim(),
-        controlNumber: data.controlNumber ? data.controlNumber.trim() : null,
-        invoiceDate: data.invoiceDate,
-        taxAmount: data.taxAmount,
-        totalAmount: data.totalAmount,
-        fileUrl: data.fileUrl ?? null,
-      },
+    if (
+      !(data.invoiceDate instanceof Date) ||
+      Number.isNaN(data.invoiceDate.getTime())
+    ) {
+      throw createHttpError(400, 'La fecha de factura (invoiceDate) no es válida');
+    }
+
+    if (
+      !Number.isFinite(data.totalAmount) ||
+      data.totalAmount <= 0 ||
+      data.totalAmount > MAX_MONETARY_AMOUNT
+    ) {
+      throw createHttpError(
+        400,
+        'El monto total de la factura (totalAmount) debe ser mayor a 0 y dentro del rango permitido'
+      );
+    }
+
+    if (
+      !Number.isFinite(data.taxAmount) ||
+      data.taxAmount < 0 ||
+      data.taxAmount > data.totalAmount
+    ) {
+      throw createHttpError(
+        400,
+        'El monto de impuesto (taxAmount) debe estar entre 0 y el total de la factura'
+      );
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ id: bigint }[]>`
+        SELECT id FROM orders WHERE id = ${data.orderId} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
+
+      const order = await tx.order.findUnique({
+        where: { id: data.orderId },
+        include: { invoices: true },
+      });
+
+      if (!order) {
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
+
+      if (
+        order.status === OrderStatus.BORRADOR ||
+        order.status === OrderStatus.CANCELADA
+      ) {
+        throw createHttpError(
+          409,
+          `No se pueden registrar facturas para una orden en estado ${order.status}`,
+          'CONFLICT'
+        );
+      }
+
+      const duplicate = order.invoices.find(
+        (inv) => inv.invoiceNumber.trim().toUpperCase() === trimmedNumber.toUpperCase()
+      );
+      if (duplicate) {
+        throw createHttpError(
+          409,
+          `Ya existe una factura con número "${trimmedNumber}" registrada en esta orden`,
+          'CONFLICT'
+        );
+      }
+
+      const orderCurrency = normalizeCurrencyCode(order.currency);
+      const orderTotalAgreed = Number(
+        orderCurrency === 'VED'
+          ? Number(order.totalAmountBs) > 0
+            ? order.totalAmountBs
+            : order.total
+          : orderCurrency === 'EUR'
+            ? order.total
+            : Number(order.totalAmountUsd) > 0
+              ? order.totalAmountUsd
+              : order.total
+      );
+
+      const alreadyInvoiced = order.invoices.reduce(
+        (acc, inv) => acc + Number(inv.totalAmount),
+        0
+      );
+      const tolerance = orderCurrency === 'VED' ? 1.0 : 0.05;
+      const newTotalInvoiced = Math.round((alreadyInvoiced + data.totalAmount) * 100) / 100;
+
+      if (newTotalInvoiced > orderTotalAgreed + tolerance) {
+        throw createHttpError(
+          400,
+          `El monto acumulado de facturas (${newTotalInvoiced.toFixed(2)} ${orderCurrency}) excede el total de la orden (${orderTotalAgreed.toFixed(2)} ${orderCurrency})`
+        );
+      }
+
+      return tx.orderInvoice.create({
+        data: {
+          orderId: data.orderId,
+          invoiceNumber: trimmedNumber,
+          controlNumber: data.controlNumber ? data.controlNumber.trim() : null,
+          invoiceDate: data.invoiceDate,
+          taxAmount: data.taxAmount,
+          totalAmount: data.totalAmount,
+          fileUrl: data.fileUrl ?? null,
+        },
+      });
     });
   }
 
@@ -63,6 +216,14 @@ export class PurchaseFinanceService {
    */
   static async registerPayment(data: RegisterPaymentDTO) {
     return prisma.$transaction(async (tx) => {
+      // Bloqueo pesimista sobre la orden para evitar doble pago / sobrepago concurrente
+      const locked = await tx.$queryRaw<{ id: bigint }[]>`
+        SELECT id FROM orders WHERE id = ${data.orderId} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
+
       const order = await tx.order.findUnique({
         where: { id: data.orderId },
         include: {
@@ -78,11 +239,26 @@ export class PurchaseFinanceService {
       });
 
       if (!order) {
-        throw new Error('Orden de compra no encontrada');
+        throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
+      }
+
+      if (
+        order.status === OrderStatus.BORRADOR ||
+        order.status === OrderStatus.CANCELADA
+      ) {
+        throw createHttpError(
+          409,
+          `No se pueden registrar pagos para una orden en estado ${order.status}`,
+          'CONFLICT'
+        );
       }
 
       if (order.paymentStatus === PaymentStatus.PAGADO) {
-        throw new Error('Esta orden ya se encuentra totalmente pagada');
+        throw createHttpError(
+          409,
+          'Esta orden ya se encuentra totalmente pagada',
+          'CONFLICT'
+        );
       }
 
       // 1. Determinar monto pagado
@@ -91,16 +267,43 @@ export class PurchaseFinanceService {
           ? Number(data.amountPaid)
           : Number(data.amount || 0);
 
-      if (rawAmount <= 0) {
-        throw new Error('El monto del pago debe ser mayor a 0');
+      if (
+        !Number.isFinite(rawAmount) ||
+        rawAmount <= 0 ||
+        rawAmount > MAX_MONETARY_AMOUNT
+      ) {
+        throw createHttpError(
+          400,
+          'El monto del pago debe ser un número finito mayor a 0 y dentro del rango permitido'
+        );
+      }
+
+      if (
+        data.exchangeRate !== undefined &&
+        data.exchangeRate !== null &&
+        (!Number.isFinite(Number(data.exchangeRate)) ||
+          Number(data.exchangeRate) <= 0)
+      ) {
+        throw createHttpError(
+          400,
+          'La tasa de cambio (exchangeRate) debe ser un número mayor a 0'
+        );
+      }
+
+      if (
+        data.paymentDate !== undefined &&
+        (!(data.paymentDate instanceof Date) ||
+          Number.isNaN(data.paymentDate.getTime()))
+      ) {
+        throw createHttpError(
+          400,
+          'La fecha de pago (paymentDate) no es válida'
+        );
       }
 
       // 2. Determinar moneda de la transacción y de la orden
-      let txCurrency = (data.transactionCurrency || 'USD').toUpperCase();
-      if (txCurrency === 'VES') txCurrency = 'VED';
-
-      let orderCurrency = (order.currency || 'USD').trim().toUpperCase();
-      if (orderCurrency === 'VES') orderCurrency = 'VED';
+      const txCurrency = normalizeCurrencyCode(data.transactionCurrency);
+      const orderCurrency = normalizeCurrencyCode(order.currency);
 
       // 3. Obtener o resolver tasas de cambio oficiales
       const currencies = await tx.currency.findMany({
@@ -116,9 +319,22 @@ export class PurchaseFinanceService {
       const bcvUsd = ves?.exchanges[0]?.rate ? Number(ves.exchanges[0].rate) : 75.0;
       const bcvEur = eur?.exchanges[0]?.rate ? Number(eur.exchanges[0].rate) : 81.5;
 
-      let effectiveRate = data.exchangeRate !== undefined && data.exchangeRate !== null ? Number(data.exchangeRate) : null;
+      let effectiveRate =
+        data.exchangeRate !== undefined && data.exchangeRate !== null
+          ? Number(data.exchangeRate)
+          : null;
       if (!effectiveRate || effectiveRate <= 0) {
-        if (txCurrency === 'VED') {
+        if (
+          (orderCurrency === 'VED' && txCurrency === 'USD') ||
+          (orderCurrency === 'USD' && txCurrency === 'VED')
+        ) {
+          effectiveRate = bcvUsd;
+        } else if (
+          (orderCurrency === 'VED' && txCurrency === 'EUR') ||
+          (orderCurrency === 'EUR' && txCurrency === 'VED')
+        ) {
+          effectiveRate = bcvEur;
+        } else if (txCurrency === 'VED') {
           effectiveRate = bcvUsd;
         } else if (txCurrency === 'EUR') {
           effectiveRate = bcvEur;
@@ -128,30 +344,21 @@ export class PurchaseFinanceService {
       }
 
       // 4. Calcular amortizedAgreed (en la moneda pactada de la orden) y amortizedAmountUsd (en USD)
-      let amortizedAgreed = rawAmount;
-      if (txCurrency === orderCurrency) {
-        amortizedAgreed = rawAmount;
-      } else if (orderCurrency === 'VED' && txCurrency === 'USD') {
-        amortizedAgreed = effectiveRate > 0 ? rawAmount * effectiveRate : rawAmount * bcvUsd;
-      } else if (orderCurrency === 'USD' && txCurrency === 'VED') {
-        amortizedAgreed = effectiveRate > 0 ? rawAmount / effectiveRate : rawAmount / bcvUsd;
-      } else if (orderCurrency === 'VED' && txCurrency === 'EUR') {
-        const rateEur = effectiveRate > 0 ? effectiveRate : bcvEur;
-        amortizedAgreed = rawAmount * rateEur;
-      } else if (orderCurrency === 'EUR' && txCurrency === 'VED') {
-        const rateEur = bcvEur > 0 ? bcvEur : (effectiveRate > 0 ? effectiveRate : 81.5);
-        amortizedAgreed = rateEur > 0 ? rawAmount / rateEur : rawAmount;
-      } else if (orderCurrency === 'EUR' && txCurrency === 'USD') {
-        amortizedAgreed = bcvEur > 0 ? (rawAmount * bcvUsd) / bcvEur : rawAmount;
-      } else if (orderCurrency === 'USD' && txCurrency === 'EUR') {
-        const rateEur = effectiveRate > 0 ? effectiveRate : bcvEur;
-        amortizedAgreed = bcvUsd > 0 ? (rawAmount * rateEur) / bcvUsd : rawAmount;
-      }
+      let amortizedAgreed = convertToOrderCurrency(
+        rawAmount,
+        txCurrency,
+        orderCurrency,
+        effectiveRate,
+        bcvUsd,
+        bcvEur
+      );
 
       // Amortización en USD referencial (Tasa EUR es en Bs./EUR)
       let amortizedAmountUsd = rawAmount;
       if (txCurrency === 'VED') {
-        amortizedAmountUsd = effectiveRate > 0 ? rawAmount / effectiveRate : rawAmount / bcvUsd;
+        const usdDiv =
+          orderCurrency === 'USD' && effectiveRate > 0 ? effectiveRate : bcvUsd;
+        amortizedAmountUsd = usdDiv > 0 ? rawAmount / usdDiv : rawAmount;
       } else if (txCurrency === 'EUR') {
         const rateEur = effectiveRate > 0 ? effectiveRate : bcvEur;
         amortizedAmountUsd = bcvUsd > 0 ? (rawAmount * rateEur) / bcvUsd : rawAmount;
@@ -161,6 +368,13 @@ export class PurchaseFinanceService {
 
       amortizedAgreed = Math.round(amortizedAgreed * 100) / 100;
       amortizedAmountUsd = Math.round(amortizedAmountUsd * 100) / 100;
+
+      if (amortizedAgreed <= 0) {
+        throw createHttpError(
+          400,
+          'El monto del pago es demasiado pequeño y amortiza 0.00 en la moneda de la orden'
+        );
+      }
 
       // 5. Determinar total contratado y acumulado abonado en la moneda de la orden
       const totalAgreed = Number(
@@ -206,23 +420,14 @@ export class PurchaseFinanceService {
         }
 
         // En la moneda de la orden
-        if (pCurr === orderCurrency) {
-          alreadyPaidAgreed += pAmt;
-        } else if (orderCurrency === 'VED' && pCurr === 'USD') {
-          alreadyPaidAgreed += pRate > 0 ? pAmt * pRate : pAmt * bcvUsd;
-        } else if (orderCurrency === 'USD' && pCurr === 'VED') {
-          alreadyPaidAgreed += pRate > 0 ? pAmt / pRate : pAmt / bcvUsd;
-        } else if (orderCurrency === 'VED' && pCurr === 'EUR') {
-          alreadyPaidAgreed += pRate > 0 ? pAmt * pRate : pAmt * bcvEur;
-        } else if (orderCurrency === 'EUR' && pCurr === 'VED') {
-          alreadyPaidAgreed += pRate > 0 ? pAmt / pRate : pAmt / bcvEur;
-        } else if (orderCurrency === 'EUR' && pCurr === 'USD') {
-          alreadyPaidAgreed += bcvEur > 0 ? (pAmt * bcvUsd) / bcvEur : pAmt;
-        } else if (orderCurrency === 'USD' && pCurr === 'EUR') {
-          alreadyPaidAgreed += bcvUsd > 0 ? (pAmt * (pRate > 10 ? pRate : bcvEur)) / bcvUsd : pAmt;
-        } else {
-          alreadyPaidAgreed += pAmt;
-        }
+        alreadyPaidAgreed += convertToOrderCurrency(
+          pAmt,
+          pCurr,
+          orderCurrency,
+          pRate,
+          bcvUsd,
+          bcvEur
+        );
       }
 
       alreadyPaidAgreed = Math.round(alreadyPaidAgreed * 100) / 100;
@@ -263,19 +468,43 @@ export class PurchaseFinanceService {
       // 7. Resolver cuenta bancaria origen si se suministró
       let resolvedBankName = data.bankName ? data.bankName.trim() : null;
       let sourceAccountId: number | null = null;
-      if (data.sourceAccountId) {
+      if (data.sourceAccountId !== undefined && data.sourceAccountId !== null) {
         const sourceAcc = await tx.bankAccount.findUnique({
           where: { id: Number(data.sourceAccountId) },
         });
-        if (sourceAcc) {
-          sourceAccountId = sourceAcc.id;
-          if (!resolvedBankName) resolvedBankName = sourceAcc.bankName;
+        if (!sourceAcc) {
+          throw createHttpError(
+            404,
+            `La cuenta bancaria origen con ID ${data.sourceAccountId} no existe`,
+            'NOT_FOUND'
+          );
         }
+        if (!sourceAcc.isActive) {
+          throw createHttpError(
+            409,
+            `La cuenta bancaria "${sourceAcc.bankName}" se encuentra inactiva y no puede utilizarse para pagos`,
+            'CONFLICT'
+          );
+        }
+        sourceAccountId = sourceAcc.id;
+        if (!resolvedBankName) resolvedBankName = sourceAcc.bankName;
       }
 
       // 8. Resolver currencyId
       let currencyId = data.currencyId ? Number(data.currencyId) : null;
-      if (!currencyId) {
+      if (currencyId !== null) {
+        const targetCurr = await tx.currency.findUnique({
+          where: { id: currencyId },
+          select: { id: true },
+        });
+        if (!targetCurr) {
+          throw createHttpError(
+            404,
+            `La moneda con ID ${currencyId} no existe`,
+            'NOT_FOUND'
+          );
+        }
+      } else {
         const targetCurr = await tx.currency.findFirst({
           where: { code: txCurrency === 'VED' ? { in: ['VES', 'VED'] } : txCurrency },
         });
@@ -327,8 +556,7 @@ export class PurchaseFinanceService {
       });
 
       // 11. Asentar registro en el Kardex General (PAGO_ORDEN)
-      const movCount = await tx.stockMovement.count();
-      const refNum = `PAGO-OC-${order.orderNumber ?? order.id}-${String(movCount + 1).padStart(4, '0')}`;
+      const refNum = `PAGO-OC-${order.orderNumber ?? order.id}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       await tx.stockMovement.create({
         data: {
           referenceNumber: refNum,
@@ -375,11 +603,10 @@ export class PurchaseFinanceService {
     });
 
     if (!order) {
-      throw new Error('Orden de compra no encontrada');
+      throw createHttpError(404, 'Orden de compra no encontrada', 'NOT_FOUND');
     }
 
-    let orderCurrency = (order.currency || 'USD').trim().toUpperCase();
-    if (orderCurrency === 'VES') orderCurrency = 'VED';
+    const orderCurrency = normalizeCurrencyCode(order.currency);
 
     const currencies = await prisma.currency.findMany({
       include: {
@@ -438,26 +665,14 @@ export class PurchaseFinanceService {
         totalPaidUsd += pAmt;
       }
 
-      if (pCurr === orderCurrency) {
-        alreadyPaidAgreed += pAmt;
-      } else if (orderCurrency === 'VED' && pCurr === 'USD') {
-        alreadyPaidAgreed += pRate > 0 ? pAmt * pRate : pAmt * bcvUsd;
-      } else if (orderCurrency === 'USD' && pCurr === 'VED') {
-        alreadyPaidAgreed += pRate > 0 ? pAmt / pRate : pAmt / bcvUsd;
-      } else if (orderCurrency === 'VED' && pCurr === 'EUR') {
-        const rateEur = pRate > 0 ? pRate : bcvEur;
-        alreadyPaidAgreed += pAmt * rateEur;
-      } else if (orderCurrency === 'EUR' && pCurr === 'VED') {
-        const rateEur = bcvEur > 0 ? bcvEur : (pRate > 0 ? pRate : 81.5);
-        alreadyPaidAgreed += rateEur > 0 ? pAmt / rateEur : pAmt;
-      } else if (orderCurrency === 'EUR' && pCurr === 'USD') {
-        alreadyPaidAgreed += bcvEur > 0 ? (pAmt * bcvUsd) / bcvEur : pAmt;
-      } else if (orderCurrency === 'USD' && pCurr === 'EUR') {
-        const rateEur = pRate > 0 ? pRate : bcvEur;
-        alreadyPaidAgreed += bcvUsd > 0 ? (pAmt * rateEur) / bcvUsd : pAmt;
-      } else {
-        alreadyPaidAgreed += pAmt;
-      }
+      alreadyPaidAgreed += convertToOrderCurrency(
+        pAmt,
+        pCurr,
+        orderCurrency,
+        pRate,
+        bcvUsd,
+        bcvEur
+      );
     }
 
     alreadyPaidAgreed = Math.round(alreadyPaidAgreed * 100) / 100;

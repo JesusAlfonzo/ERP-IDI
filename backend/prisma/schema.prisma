@@ -651,9 +651,10 @@ model BankAccount {
   type          String         @default("CORRIENTE") // 'CORRIENTE', 'CUSTODIA', 'EFECTIVO'
   currency      String         @default("USD") // 'USD', 'EUR', 'VED'
   holderName    String         @map("holder_name")
-  holderId      String         @map("holder_id")
-  isActive      Boolean        @default(true) @map("is_active")
-  createdAt     DateTime       @default(now()) @map("created_at")
+  holderId       String         @map("holder_id")
+  isActive       Boolean        @default(true) @map("is_active")
+  currentBalance Decimal        @default(0) @map("current_balance") @db.Decimal(18, 2)
+  createdAt      DateTime       @default(now()) @map("created_at")
   updatedAt     DateTime       @updatedAt @map("updated_at")
 
   payments             OrderPayment[]
@@ -857,6 +858,8 @@ model BankAccountMovement {
 
   @@index([bankAccountId])
   @@index([movementDate])
+  @@index([bankAccountId, movementDate])
+  @@index([bankAccountId, createdAt])
   @@map("bank_account_movements")
 }
 

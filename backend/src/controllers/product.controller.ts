@@ -151,6 +151,7 @@ export const createProduct = async (
   try {
     const {
       name,
+      sku,
       categoryId,
       baseUnitId,
       purchaseUnitId,
@@ -181,6 +182,7 @@ export const createProduct = async (
     const isLabReagentVal = Boolean(isLabReagent);
     const newProductData: CreateProductDTO = {
       name: String(name),
+      ...(sku !== undefined ? { sku: String(sku) } : {}),
       categoryId: Number(categoryId),
       baseUnitId: Number(baseUnitId),
       purchaseUnitId: purchaseUnitId ? Number(purchaseUnitId) : null,
@@ -232,6 +234,7 @@ export const updateProduct = async (
 
     const {
       name,
+      sku,
       categoryId,
       baseUnitId,
       purchaseUnitId,
@@ -254,13 +257,14 @@ export const updateProduct = async (
 
     const updateData: UpdateProductDTO = {};
     if (name !== undefined) updateData.name = String(name).trim();
+    if (sku !== undefined) updateData.sku = String(sku).trim();
     if (categoryId !== undefined) updateData.categoryId = Number(categoryId);
     if (baseUnitId !== undefined) updateData.baseUnitId = Number(baseUnitId);
     if (purchaseUnitId !== undefined) {
       updateData.purchaseUnitId = purchaseUnitId ? Number(purchaseUnitId) : null;
     }
     if (conversionFactor !== undefined) {
-      updateData.conversionFactor = Number(conversionFactor) || 1;
+      updateData.conversionFactor = Number(conversionFactor);
     }
     if (brandId !== undefined) {
       updateData.brandId = brandId ? Number(brandId) : null;
@@ -275,7 +279,7 @@ export const updateProduct = async (
       updateData.isTaxExempt = Boolean(isTaxExempt);
     }
     if (minStockAlert !== undefined) {
-      updateData.minStockAlert = Number(minStockAlert) || 0;
+      updateData.minStockAlert = Number(minStockAlert);
     }
     if (isLabReagent !== undefined) {
       updateData.isLabReagent = Boolean(isLabReagent);
@@ -381,6 +385,32 @@ export const getProductById = async (
     res.status(200).json({
       status: 'SUCCESS',
       data: serializeBigInt(product),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteProduct = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const rawId = req.params.id;
+    const id = Array.isArray(rawId) ? rawId[0] : rawId;
+    if (!id) {
+      res
+        .status(400)
+        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
+      return;
+    }
+
+    const deleted = await ProductService.deleteProduct(BigInt(id));
+    res.status(200).json({
+      status: 'SUCCESS',
+      message: 'Insumo eliminado exitosamente',
+      data: serializeBigInt(deleted),
     });
   } catch (error) {
     next(error);

@@ -15,3 +15,33 @@ export const validateRequest = (schema: ZodType) => {
     }
   };
 };
+
+export const validateParams = (schema: ZodType) => {
+  return async (
+    req: Request,
+    _res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      await schema.parseAsync(req.params);
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
+};
+
+export const validateQuery = (schema: ZodType) => {
+  return async (
+    req: Request,
+    _res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      await schema.parseAsync(req.query);
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
+};

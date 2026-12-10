@@ -1,20 +1,47 @@
+import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import { prisma } from '../src/config/prisma.js';
 
-/**
- * Genera un token JWT válido para pruebas de integración con rol ADMINISTRADOR
- */
 const JWT_SECRET = process.env.JWT_SECRET || 'jwt_default_secret_key';
+
+// Resolver el usuario administrador real en PostgreSQL al cargar el módulo de pruebas
+// para que getAdminAuthToken() siga siendo síncrono y no viole FKs (created_by_id).
+const resolvedAdminUser = await (async () => {
+  try {
+    const adminByUsername = await prisma.user.findUnique({
+      where: { username: 'admin' },
+      select: { id: true, username: true, email: true, department: true },
+    });
+    if (adminByUsername) return adminByUsername;
+
+    const firstActive = await prisma.user.findFirst({
+      where: { isActive: true },
+      orderBy: { id: 'asc' },
+      select: { id: true, username: true, email: true, department: true },
+    });
+    if (firstActive) return firstActive;
+  } catch {
+    // Fallback si la BD no está disponible durante carga de tests puramente unitarios
+  }
+  return {
+    id: 1,
+    username: 'admin',
+    email: 'admin@idi.ucv.ve',
+    department: 'Sistemas',
+  };
+})();
 
 /**
  * Genera un token JWT válido para pruebas de integración con rol ADMINISTRADOR
  */
 export const getAdminAuthToken = (): string => {
   const payload = {
-    id: 1,
-    username: 'admin',
-    email: 'admin@idi.ucv.ve',
-    department: 'Sistemas',
+    id: resolvedAdminUser.id,
+    username: resolvedAdminUser.username,
+    email: resolvedAdminUser.email,
+    department: resolvedAdminUser.department,
     roles: ['ADMINISTRADOR'],
+    jti: crypto.randomUUID(),
   };
 
   return jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' });
@@ -30,6 +57,7 @@ export const getAuthTokenForRoles = (roles: string[]): string => {
     email: 'testuser@idi.ucv.ve',
     department: 'Laboratorio',
     roles,
+    jti: crypto.randomUUID(),
   };
 
   return jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' });
@@ -39,7 +67,6 @@ export const getAuthTokenForRoles = (roles: string[]): string => {
  * Helper para asegurar la existencia de un Departamento de pruebas en la base de datos
  */
 export const getOrCreateTestDepartment = async () => {
-  const { prisma } = await import('../src/config/prisma.js');
   return prisma.department.upsert({
     where: { code: 'DEP-TEST' },
     update: {},
@@ -51,4 +78,3 @@ export const getOrCreateTestDepartment = async () => {
     },
   });
 };
-

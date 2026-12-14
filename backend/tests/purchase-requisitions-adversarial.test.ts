@@ -853,4 +853,398 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
       expect(res.body.status).toBe('VALIDATION_ERROR');
     });
   });
+
+  // =========================================================================
+  // 2. CONVERSIÓN A ORDEN DE COMPRA (POST /:id/convert-to-order)
+  // =========================================================================
+  describe('2. Conversión a Orden de Compra', () => {
+    it('2.1 Debe rechazar (409 CONFLICT) convertir una preorden en estado BORRADOR sin crear órdenes', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const res = await request(app)
+        .post(`/api/purchase-requisitions/${reqBor.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          exchangeRate: 80,
+          items: [
+            {
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 5,
+              unitPrice: 20,
+            },
+          ],
+        });
+      expect(res.status).toBe(409);
+      expect(res.body.status).toBe('CONFLICT');
+
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqBor.id } });
+      expect(ordersCount).toBe(0);
+    });
+
+    it('2.2 Debe rechazar (409 CONFLICT) convertir una preorden en estado CANCELADA', async () => {
+      const reqCanc = await createRequisitionInDb(PurchaseRequisitionStatus.CANCELADA);
+      const res = await request(app)
+        .post(`/api/purchase-requisitions/${reqCanc.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          exchangeRate: 80,
+          items: [
+            {
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 5,
+              unitPrice: 20,
+            },
+          ],
+        });
+      expect(res.status).toBe(409);
+      expect(res.body.status).toBe('CONFLICT');
+
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqCanc.id } });
+      expect(ordersCount).toBe(0);
+    });
+
+    it('2.3 Debe rechazar (409 CONFLICT) convertir por segunda vez una preorden ya ADJUDICADA', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const payload = {
+        supplierId: activeSalesSupplierId,
+        currencyId: usdCurrencyId,
+        exchangeRate: 80,
+        items: [
+          {
+            productId: Number(activeProductId),
+            unitId: baseUnitId,
+            quantityOrdered: 4,
+            unitPrice: 15,
+          },
+        ],
+      };
+
+      const first = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send(payload);
+      expect(first.status).toBe(201);
+      createdOrderIds.push(BigInt(first.body.data.id));
+
+      const second = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send(payload);
+      expect(second.status).toBe(409);
+      expect(second.body.status).toBe('CONFLICT');
+
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqCot.id } });
+      expect(ordersCount).toBe(1);
+    });
+
+    it('2.4 Debe rechazar (409 CONFLICT) crear orden directa vía POST /api/orders vinculada a preorden en BORRADOR', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const res = await request(app)
+        .post('/api/orders')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          exchangeRate: 80,
+          requisitionId: Number(reqBor.id),
+          items: [
+            {
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 2,
+              unitPrice: 10,
+            },
+          ],
+        });
+      expect(res.status).toBe(409);
+      expect(res.body.status).toBe('CONFLICT');
+    });
+
+    it('2.5 Debe rechazar payloads inválidos al convertir (sin proveedor, sin moneda, items vacíos, <=0, duplicados)', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+
+      // Sin supplierId
+      const resNoSup = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          currencyId: usdCurrencyId,
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityOrdered: 1, unitPrice: 10 }],
+        });
+      expect(resNoSup.status).toBe(400);
+      expect(resNoSup.body.status).toBe('VALIDATION_ERROR');
+
+      // Sin moneda
+      const resNoCurr = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityOrdered: 1, unitPrice: 10 }],
+        });
+      expect(resNoCurr.status).toBe(400);
+      expect(resNoCurr.body.status).toBe('VALIDATION_ERROR');
+
+      // items vacíos
+      const resEmptyItems = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [],
+        });
+      expect(resEmptyItems.status).toBe(400);
+      expect(resEmptyItems.body.status).toBe('VALIDATION_ERROR');
+
+      // unitPrice = 0 y quantityOrdered = -1
+      const resZeroPrice = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityOrdered: 1, unitPrice: 0 }],
+        });
+      expect(resZeroPrice.status).toBe(400);
+      expect(resZeroPrice.body.status).toBe('VALIDATION_ERROR');
+
+      // Productos duplicados
+      const resDup = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [
+            { productId: Number(activeProductId), unitId: baseUnitId, quantityOrdered: 1, unitPrice: 10 },
+            { productId: Number(activeProductId), unitId: purchaseUnitId, quantityOrdered: 2, unitPrice: 50 },
+          ],
+        });
+      expect(resDup.status).toBe(400);
+      expect(resDup.body.status).toBe('VALIDATION_ERROR');
+    });
+
+    it('2.6 Debe rechazar proveedor, producto, unidad o moneda inexistentes/inactivos al convertir', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const validItem = {
+        productId: Number(activeProductId),
+        unitId: baseUnitId,
+        quantityOrdered: 2,
+        unitPrice: 10,
+      };
+
+      // Proveedor inexistente -> 404
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({ supplierId: 999999999, currencyId: usdCurrencyId, items: [validItem] })
+        ).status
+      ).toBe(404);
+
+      // Proveedor inactivo -> 409
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({ supplierId: inactiveSupplierId, currencyId: usdCurrencyId, items: [validItem] })
+        ).status
+      ).toBe(409);
+
+      // Proveedor de SERVICIOS -> 400
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({ supplierId: serviceOnlySupplierId, currencyId: usdCurrencyId, items: [validItem] })
+        ).status
+      ).toBe(400);
+
+      // Producto inexistente -> 404
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({
+              supplierId: activeSalesSupplierId,
+              currencyId: usdCurrencyId,
+              items: [{ ...validItem, productId: 999999999 }],
+            })
+        ).status
+      ).toBe(404);
+
+      // Producto inactivo -> 409
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({
+              supplierId: activeSalesSupplierId,
+              currencyId: usdCurrencyId,
+              items: [{ ...validItem, productId: Number(inactiveProductId) }],
+            })
+        ).status
+      ).toBe(409);
+
+      // Unidad inexistente -> 404
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({
+              supplierId: activeSalesSupplierId,
+              currencyId: usdCurrencyId,
+              items: [{ ...validItem, unitId: 999999999 }],
+            })
+        ).status
+      ).toBe(404);
+
+      // Moneda inexistente -> 404
+      expect(
+        (
+          await request(app)
+            .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+            .set('Authorization', `Bearer ${comprasToken}`)
+            .send({
+              supplierId: activeSalesSupplierId,
+              currencyId: 999999999,
+              items: [validItem],
+            })
+        ).status
+      ).toBe(404);
+
+      // La preorden sigue EN_COTIZACION y sin órdenes huérfanas
+      const verify = await prisma.purchaseRequisition.findUnique({ where: { id: reqCot.id } });
+      expect(verify?.status).toBe(PurchaseRequisitionStatus.EN_COTIZACION);
+      expect(await prisma.order.count({ where: { requisitionId: reqCot.id } })).toBe(0);
+    });
+
+    it('2.7 Debe rechazar (404 NOT_FOUND) itemId inexistente o perteneciente a otra preorden', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const otherReq = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const foreignItemId = otherReq.items[0]!.id;
+
+      const resForeign = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [
+            {
+              itemId: Number(foreignItemId),
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 2,
+              unitPrice: 10,
+            },
+          ],
+        });
+      expect(resForeign.status).toBe(404);
+      expect(resForeign.body.status).toBe('NOT_FOUND');
+
+      const verify = await prisma.purchaseRequisition.findUnique({ where: { id: reqCot.id } });
+      expect(verify?.status).toBe(PurchaseRequisitionStatus.EN_COTIZACION);
+      expect(await prisma.order.count({ where: { requisitionId: reqCot.id } })).toBe(0);
+    });
+
+    it('2.8 Debe conservar exactamente ítems, cantidades, precios, moneda y cálculo SENIAT al convertir (USD y EUR)', async () => {
+      // Caso A: USD con ítem gravable (empaque x10) + ítem exento
+      const reqUsd = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const resUsd = await request(app)
+        .post(`/api/purchase-requisitions/${reqUsd.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          exchangeRate: 80,
+          notes: 'Adjudicación exacta USD',
+          items: [
+            {
+              itemId: Number(reqUsd.items[0]!.id),
+              productId: Number(activeProductId),
+              unitId: purchaseUnitId,
+              quantityOrdered: 3,
+              unitPrice: 100,
+              isExempt: false,
+            },
+            {
+              productId: Number(secondActiveProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 5,
+              unitPrice: 20,
+              isExempt: true,
+            },
+          ],
+        });
+
+      expect(resUsd.status).toBe(201);
+      const orderUsd = resUsd.body.data;
+      createdOrderIds.push(BigInt(orderUsd.id));
+
+      expect(String(orderUsd.requisitionId)).toBe(String(reqUsd.id));
+      expect(orderUsd.supplierId).toBe(activeSalesSupplierId);
+      expect(orderUsd.currency).toBe('USD');
+      expect(Number(orderUsd.exchangeRate)).toBe(80);
+      expect(Number(orderUsd.taxableAmount)).toBe(300);
+      expect(Number(orderUsd.exemptAmount)).toBe(100);
+      expect(Number(orderUsd.taxAmount)).toBe(48);
+      expect(Number(orderUsd.totalAmount)).toBe(448);
+      expect(Number(orderUsd.totalAmountUsd)).toBe(448);
+      expect(Number(orderUsd.totalAmountBs)).toBe(35840);
+      expect(orderUsd.items).toHaveLength(2);
+
+      const item1 = orderUsd.items.find((i: any) => String(i.productId) === String(activeProductId));
+      expect(Number(item1.quantityOrdered)).toBe(3);
+      expect(Number(item1.unitPrice)).toBe(100);
+      expect(Number(item1.multiplier)).toBe(10);
+      expect(Number(item1.baseQuantity)).toBe(30);
+      expect(item1.unitId).toBe(purchaseUnitId);
+
+      const verifyUsdReq = await prisma.purchaseRequisition.findUnique({ where: { id: reqUsd.id } });
+      expect(verifyUsdReq?.status).toBe(PurchaseRequisitionStatus.ADJUDICADA);
+
+      // Caso B: EUR
+      const reqEur = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const resEur = await request(app)
+        .post(`/api/purchase-requisitions/${reqEur.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${administracionToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: eurCurrencyId,
+          currency: 'EUR',
+          exchangeRate: 90,
+          items: [
+            {
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 2,
+              unitPrice: 50,
+              isExempt: false,
+            },
+          ],
+        });
+
+      expect(resEur.status).toBe(201);
+      const orderEur = resEur.body.data;
+      createdOrderIds.push(BigInt(orderEur.id));
+      expect(orderEur.currency).toBe('EUR');
+      expect(Number(orderEur.taxableAmount)).toBe(100);
+      expect(Number(orderEur.taxAmount)).toBe(16);
+      expect(Number(orderEur.totalAmount)).toBe(116);
+      expect(Number(orderEur.totalAmountBs)).toBe(10440);
+    });
+  });
 });

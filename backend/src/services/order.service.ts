@@ -526,6 +526,130 @@ export class OrderService {
     };
   }
 
+  static async createOrderInTx(
+    tx: Prisma.TransactionClient,
+    data: CreateOrderDTO,
+    precomputed?: Awaited<ReturnType<typeof OrderService.computeOrderCalculations>>
+  ) {
+    const calc =
+      precomputed ??
+      (await this.computeOrderCalculations({
+        supplierId: data.supplierId,
+        currency: data.currency,
+        currencyId: data.currencyId,
+        exchangeRate: data.exchangeRate,
+        items: data.items,
+      }));
+
+    // Serializar la asignación de correlativo anual para evitar colisiones P2002
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001001)`;
+
+    const currentYear = new Date().getFullYear();
+    const latestOrder = await tx.order.findFirst({
+      where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
+      orderBy: { orderNumber: 'desc' },
+    });
+
+    let nextSeq = 1;
+    if (latestOrder) {
+      const parts = latestOrder.orderNumber.split('-');
+      const seqStr = parts[2];
+      const seq = seqStr ? parseInt(seqStr, 10) : NaN;
+      if (!isNaN(seq)) nextSeq = seq + 1;
+    }
+    const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
+
+    if (data.requisitionId) {
+      const reqRows = await tx.$queryRaw<
+        { id: bigint; status: PurchaseRequisitionStatus }[]
+      >`SELECT id, status FROM purchase_requisitions WHERE id = ${data.requisitionId} FOR UPDATE`;
+      const req = reqRows[0];
+      if (!req) {
+        throw createHttpError(
+          404,
+          `La requisición con ID ${data.requisitionId} no existe`,
+          'NOT_FOUND'
+        );
+      }
+      if (req.status !== PurchaseRequisitionStatus.EN_COTIZACION) {
+        throw createHttpError(
+          409,
+          `La requisición #${data.requisitionId} se encuentra en estado ${req.status} y solo puede adjudicarse desde EN_COTIZACION`,
+          'CONFLICT'
+        );
+      }
+    }
+
+    const createdOrder = await tx.order.create({
+      data: {
+        orderNumber,
+        supplierId: calc.supplierId,
+        currency: calc.currencyCode,
+        currencyId: calc.resolvedCurrencyId,
+        exchangeRate: calc.exchangeRate,
+        status: OrderStatus.BORRADOR,
+        paymentStatus: PaymentStatus.PENDIENTE,
+        receptionStatus: ReceptionStatus.PENDIENTE,
+        subtotal: calc.subtotal,
+        taxTotal: calc.taxTotal,
+        total: calc.total,
+        taxableAmount: calc.taxableAmount,
+        exemptAmount: calc.exemptAmount,
+        taxAmount: calc.taxAmount,
+        totalAmount: calc.totalAmount,
+        taxableAmountUsd: calc.taxableAmountUsd,
+        exemptAmountUsd: calc.exemptAmountUsd,
+        taxAmountUsd: calc.taxAmountUsd,
+        totalAmountUsd: calc.totalAmountUsd,
+        totalAmountBs: calc.totalAmountBs,
+        requisitionId: data.requisitionId ?? null,
+        notes: data.notes ?? null,
+        createdById: data.createdById,
+        items: {
+          create: calc.processedItems.map((pi) => ({
+            productId: pi.productId,
+            unitId: pi.unitId,
+            quantityOrdered: pi.quantityOrdered,
+            multiplier: pi.multiplier,
+            baseQuantity: pi.baseQuantity,
+            unitPrice: pi.unitPrice,
+            taxRate: pi.taxRate,
+            isExempt: pi.isExempt,
+            totalLine: pi.totalLine,
+          })),
+        },
+      },
+      include: {
+        items: {
+          include: {
+            product: {
+              include: { baseUnit: true, purchaseUnit: true },
+            },
+            unit: true,
+          },
+        },
+        supplier: true,
+        currencyRel: true,
+        requisition: {
+          select: {
+            id: true,
+            requisitionNumber: true,
+            departmentSection: true,
+          },
+        },
+      },
+    });
+
+    if (data.requisitionId) {
+      await tx.purchaseRequisition.update({
+        where: { id: data.requisitionId },
+        data: { status: PurchaseRequisitionStatus.ADJUDICADA },
+      });
+    }
+
+    return createdOrder;
+  }
+
   static async createOrder(data: CreateOrderDTO) {
     const calc = await this.computeOrderCalculations({
       supplierId: data.supplierId,
@@ -535,118 +659,7 @@ export class OrderService {
       items: data.items,
     });
 
-    return prisma.$transaction(async (tx) => {
-      // Serializar la asignación de correlativo anual para evitar colisiones P2002
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001001)`;
-
-      const currentYear = new Date().getFullYear();
-      const latestOrder = await tx.order.findFirst({
-        where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
-        orderBy: { orderNumber: 'desc' },
-      });
-
-      let nextSeq = 1;
-      if (latestOrder) {
-        const parts = latestOrder.orderNumber.split('-');
-        const seqStr = parts[2];
-        const seq = seqStr ? parseInt(seqStr, 10) : NaN;
-        if (!isNaN(seq)) nextSeq = seq + 1;
-      }
-      const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
-
-      if (data.requisitionId) {
-        const req = await tx.purchaseRequisition.findUnique({
-          where: { id: data.requisitionId },
-          select: { id: true, status: true },
-        });
-        if (!req) {
-          throw createHttpError(
-            404,
-            `La requisición con ID ${data.requisitionId} no existe`,
-            'NOT_FOUND'
-          );
-        }
-        if (
-          req.status === PurchaseRequisitionStatus.ADJUDICADA ||
-          req.status === PurchaseRequisitionStatus.CANCELADA
-        ) {
-          throw createHttpError(
-            409,
-            `La requisición #${data.requisitionId} ya se encuentra en estado ${req.status} y no puede adjudicarse nuevamente`,
-            'CONFLICT'
-          );
-        }
-      }
-
-      const createdOrder = await tx.order.create({
-        data: {
-          orderNumber,
-          supplierId: calc.supplierId,
-          currency: calc.currencyCode,
-          currencyId: calc.resolvedCurrencyId,
-          exchangeRate: calc.exchangeRate,
-          status: OrderStatus.BORRADOR,
-          paymentStatus: PaymentStatus.PENDIENTE,
-          receptionStatus: ReceptionStatus.PENDIENTE,
-          subtotal: calc.subtotal,
-          taxTotal: calc.taxTotal,
-          total: calc.total,
-          taxableAmount: calc.taxableAmount,
-          exemptAmount: calc.exemptAmount,
-          taxAmount: calc.taxAmount,
-          totalAmount: calc.totalAmount,
-          taxableAmountUsd: calc.taxableAmountUsd,
-          exemptAmountUsd: calc.exemptAmountUsd,
-          taxAmountUsd: calc.taxAmountUsd,
-          totalAmountUsd: calc.totalAmountUsd,
-          totalAmountBs: calc.totalAmountBs,
-          requisitionId: data.requisitionId ?? null,
-          notes: data.notes ?? null,
-          createdById: data.createdById,
-          items: {
-            create: calc.processedItems.map((pi) => ({
-              productId: pi.productId,
-              unitId: pi.unitId,
-              quantityOrdered: pi.quantityOrdered,
-              multiplier: pi.multiplier,
-              baseQuantity: pi.baseQuantity,
-              unitPrice: pi.unitPrice,
-              taxRate: pi.taxRate,
-              isExempt: pi.isExempt,
-              totalLine: pi.totalLine,
-            })),
-          },
-        },
-        include: {
-          items: {
-            include: {
-              product: {
-                include: { baseUnit: true, purchaseUnit: true },
-              },
-              unit: true,
-            },
-          },
-          supplier: true,
-          currencyRel: true,
-          requisition: {
-            select: {
-              id: true,
-              requisitionNumber: true,
-              departmentSection: true,
-            },
-          },
-        },
-      });
-
-      if (data.requisitionId) {
-        await tx.purchaseRequisition.update({
-          where: { id: data.requisitionId },
-          data: { status: 'ADJUDICADA' },
-        });
-      }
-
-      return createdOrder;
-    });
+    return prisma.$transaction((tx) => this.createOrderInTx(tx, data, calc));
   }
 
   static async updateOrder(orderId: bigint, data: UpdateOrderDTO) {

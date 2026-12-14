@@ -441,53 +441,103 @@ export class PurchaseRequisitionService {
     id: bigint,
     data: ConvertRequisitionToOrderDTO
   ) {
-    const requisition = await prisma.purchaseRequisition.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-
-    if (!requisition) {
-      throw createHttpError(404, 'Preorden de compra no encontrada', 'NOT_FOUND');
-    }
-
-    if (requisition.status === PurchaseRequisitionStatus.CANCELADA) {
-      throw new Error('No se puede convertir una preorden cancelada en orden de compra');
-    }
-
     if (!data.items || data.items.length === 0) {
-      throw new Error('Debe proporcionar los renglones adjudicados con sus precios');
+      throw createHttpError(
+        400,
+        'Debe proporcionar los renglones adjudicados con sus precios'
+      );
     }
 
-    // Generar la orden de compra a través de OrderService
-    const order = await OrderService.createOrder({
-      supplierId: data.supplierId,
-      currencyId: data.currencyId,
-      currency: data.currency,
-      exchangeRate: data.exchangeRate,
-      requisitionId: requisition.id,
-      notes: data.notes ?? `Generada a partir de preorden ${requisition.requisitionNumber}`,
-      createdById: data.createdById,
-      items: data.items.map((it) => ({
-        productId: it.productId,
-        unitId: it.unitId,
-        quantityOrdered: it.quantityOrdered,
-        unitPrice: it.unitPrice,
-        isExempt: it.isExempt ?? false,
-      })),
-    });
+    const { order, requisitionMeta } = await prisma.$transaction(async (tx) => {
+      const reqRows = await tx.$queryRaw<
+        {
+          id: bigint;
+          status: PurchaseRequisitionStatus;
+          requisition_number: string;
+          created_by_id: number;
+        }[]
+      >`SELECT id, status, requisition_number, created_by_id FROM purchase_requisitions WHERE id = ${id} FOR UPDATE`;
 
-    // Actualizar estado de la preorden a ADJUDICADA
-    await prisma.purchaseRequisition.update({
-      where: { id },
-      data: { status: PurchaseRequisitionStatus.ADJUDICADA },
+      const requisition = reqRows[0];
+      if (!requisition) {
+        throw createHttpError(
+          404,
+          'Preorden de compra no encontrada',
+          'NOT_FOUND'
+        );
+      }
+
+      if (requisition.status !== PurchaseRequisitionStatus.EN_COTIZACION) {
+        throw createHttpError(
+          409,
+          `Solo se pueden convertir preórdenes en estado EN_COTIZACION. La preorden actual se encuentra en estado ${requisition.status}.`,
+          'CONFLICT'
+        );
+      }
+
+      const providedItemIds = Array.from(
+        new Set(
+          data.items
+            .map((it) => it.itemId)
+            .filter((itemId): itemId is bigint => itemId !== undefined)
+        )
+      );
+      if (providedItemIds.length > 0) {
+        const ownedItems = await tx.purchaseRequisitionItem.findMany({
+          where: {
+            id: { in: providedItemIds },
+            requisitionId: id,
+          },
+          select: { id: true },
+        });
+        const ownedSet = new Set(ownedItems.map((oi) => oi.id.toString()));
+        for (const itemId of providedItemIds) {
+          if (!ownedSet.has(itemId.toString())) {
+            throw createHttpError(
+              404,
+              `El ítem #${itemId} no existe o no pertenece a la preorden #${id}`,
+              'NOT_FOUND'
+            );
+          }
+        }
+      }
+
+      // Generar la orden de compra y marcar la preorden como ADJUDICADA atómicamente en tx
+      const createdOrder = await OrderService.createOrderInTx(tx, {
+        supplierId: data.supplierId,
+        currencyId: data.currencyId,
+        currency: data.currency,
+        exchangeRate: data.exchangeRate,
+        requisitionId: requisition.id,
+        notes:
+          data.notes ??
+          `Generada a partir de preorden ${requisition.requisition_number}`,
+        createdById: data.createdById,
+        items: data.items.map((it) => ({
+          productId: it.productId,
+          unitId: it.unitId,
+          quantityOrdered: it.quantityOrdered,
+          unitPrice: it.unitPrice,
+          isExempt: it.isExempt ?? false,
+        })),
+      });
+
+      return {
+        order: createdOrder,
+        requisitionMeta: {
+          id: requisition.id,
+          requisitionNumber: requisition.requisition_number,
+          createdById: requisition.created_by_id,
+        },
+      };
     });
 
     void DashboardService.invalidateCache();
-    RealtimeService.notifyUser(requisition.createdById, {
+    RealtimeService.notifyUser(requisitionMeta.createdById, {
       type: 'SUCCESS',
-      title: `Preorden #${requisition.requisitionNumber} Adjudicada`,
+      title: `Preorden #${requisitionMeta.requisitionNumber} Adjudicada`,
       message: 'Tu requerimiento fue convertido en orden de compra.',
-      link: `/purchasing/requisitions/${requisition.id}`,
+      link: `/purchasing/requisitions/${requisitionMeta.id}`,
     });
 
     return order;

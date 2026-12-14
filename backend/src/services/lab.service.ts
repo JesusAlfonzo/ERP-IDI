@@ -1650,17 +1650,46 @@ export class LabService {
   }
 
   static async assignUsersToLabArea(labAreaId: number, userIds: number[]) {
+    const uniqueUserIds = Array.from(new Set(userIds));
     return prisma.$transaction(async (tx) => {
       const area = await tx.labArea.findUnique({ where: { id: labAreaId } });
       if (!area) {
         throw createHttpError(404, 'Área de laboratorio no encontrada', 'NOT_FOUND');
       }
+      if (!area.isActive) {
+        throw createHttpError(
+          409,
+          'No se pueden asignar usuarios a un área de laboratorio inactiva',
+          'CONFLICT'
+        );
+      }
+
+      if (uniqueUserIds.length > 0) {
+        const users = await tx.user.findMany({
+          where: { id: { in: uniqueUserIds } },
+          select: { id: true, isActive: true },
+        });
+        if (users.length !== uniqueUserIds.length) {
+          throw createHttpError(
+            404,
+            'Uno o más usuarios solicitados no existen',
+            'NOT_FOUND'
+          );
+        }
+        if (users.some((u) => !u.isActive)) {
+          throw createHttpError(
+            409,
+            'No se pueden asignar usuarios inactivos a un área de laboratorio',
+            'CONFLICT'
+          );
+        }
+      }
 
       await tx.userLabArea.deleteMany({ where: { labAreaId } });
 
-      if (userIds.length > 0) {
+      if (uniqueUserIds.length > 0) {
         await tx.userLabArea.createMany({
-          data: userIds.map((userId) => ({
+          data: uniqueUserIds.map((userId) => ({
             labAreaId,
             userId,
           })),

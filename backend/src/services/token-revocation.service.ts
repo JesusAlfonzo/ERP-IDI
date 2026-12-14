@@ -8,7 +8,25 @@ const MAX_LOCAL_ENTRIES = 10_000;
 
 // Fallback local en memoria para garantizar revocación incluso cuando Redis está offline
 const localBlacklist = new Map<string, number>(); // tokenId -> expiresAtMs
-const localUserRevokedAt = new Map<number, { revokedAtSec: number; expiresAtMs: number }>();
+const localUserRevokedAt = new Map<number, { revokedAtMs: number; expiresAtMs: number }>();
+
+function normalizeRevokedAtMs(value: number): number {
+  // Compatibilidad con claves legacy guardadas en segundos (< 1e12)
+  return value < 1_000_000_000_000 ? value * 1000 : value;
+}
+
+function isIssuedBeforeRevocation(
+  decoded: AuthUserPayload,
+  revokedAtMs: number
+): boolean {
+  if (typeof decoded.iatMs === 'number') {
+    return decoded.iatMs < revokedAtMs;
+  }
+  if (typeof decoded.iat === 'number') {
+    return decoded.iat * 1000 <= revokedAtMs;
+  }
+  return false;
+}
 
 function pruneLocalMaps(nowMs: number): void {
   if (localBlacklist.size > MAX_LOCAL_ENTRIES) {
@@ -67,16 +85,15 @@ export class TokenRevocationService {
    */
   static async revokeAllUserTokens(userId: number): Promise<boolean> {
     const nowMs = Date.now();
-    const revokedAtSec = Math.floor(nowMs / 1000);
     pruneLocalMaps(nowMs);
     localUserRevokedAt.set(userId, {
-      revokedAtSec,
+      revokedAtMs: nowMs,
       expiresAtMs: nowMs + USER_REVOCATION_TTL_SEC * 1000,
     });
 
     const storedInRedis = await CacheService.set(
       `auth:user-revoked:${userId}`,
-      revokedAtSec,
+      nowMs,
       USER_REVOCATION_TTL_SEC
     );
     return storedInRedis || true;
@@ -105,10 +122,7 @@ export class TokenRevocationService {
     if (localUserEntry !== undefined) {
       if (localUserEntry.expiresAtMs <= nowMs) {
         localUserRevokedAt.delete(decoded.id);
-      } else if (
-        typeof decoded.iat === 'number' &&
-        decoded.iat <= localUserEntry.revokedAtSec
-      ) {
+      } else if (isIssuedBeforeRevocation(decoded, localUserEntry.revokedAtMs)) {
         return true;
       }
     }
@@ -124,8 +138,7 @@ export class TokenRevocationService {
 
     if (
       typeof userRevokedAt === 'number' &&
-      typeof decoded.iat === 'number' &&
-      decoded.iat <= userRevokedAt
+      isIssuedBeforeRevocation(decoded, normalizeRevokedAtMs(userRevokedAt))
     ) {
       return true;
     }

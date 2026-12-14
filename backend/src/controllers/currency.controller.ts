@@ -2,6 +2,21 @@ import type { Request, Response, NextFunction } from 'express';
 import { CurrencyService } from '../services/currency.service.js';
 import { serializeBigInt } from '../utils/serializer.js';
 import { prisma } from '../config/prisma.js';
+import type { RegisterCurrencyRateBody } from '../schemas/currency.schema.js';
+
+function createHttpError(
+  message: string,
+  statusCode: number,
+  status: string
+): Error & { statusCode: number; status: string } {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status: string;
+  };
+  err.statusCode = statusCode;
+  err.status = status;
+  return err;
+}
 
 export const getCurrenciesWithRates = async (
   _req: Request,
@@ -25,67 +40,84 @@ export const registerExchangeRate = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { currencyId, code, rate, usdRate, eurRate, effectiveDate } = req.body;
-
-    let targetCurrencyId = currencyId ? Number(currencyId) : undefined;
-    let targetRate = rate !== undefined && rate !== null ? Number(rate) : undefined;
-
-    // Si no vino currencyId explícito, resolverlo por code o por usdRate/eurRate
-    if (!targetCurrencyId) {
-      const allCurrencies = await prisma.currency.findMany();
-      if (code) {
-        const found = allCurrencies.find((c) => c.code === code);
-        if (found) targetCurrencyId = found.id;
-      } else if (usdRate !== undefined && usdRate !== null) {
-        const ves = allCurrencies.find((c) => c.code === 'VES' || c.code === 'VED');
-        if (ves) {
-          targetCurrencyId = ves.id;
-          targetRate = Number(usdRate);
-        }
-      } else if (eurRate !== undefined && eurRate !== null) {
-        const eur = allCurrencies.find((c) => c.code === 'EUR');
-        if (eur) {
-          targetCurrencyId = eur.id;
-          targetRate = Number(eurRate);
-        }
-      }
-    }
-
-    if (!targetCurrencyId || targetRate === undefined || isNaN(targetRate)) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'Debe especificar el id o código de la moneda y una tasa de cambio válida',
+    const userId = req.user?.id;
+    if (!userId) {
+      res.status(401).json({
+        status: 'UNAUTHORIZED',
+        message: 'Usuario no autenticado',
       });
       return;
     }
 
-    // Resolver usuario responsable
-    let userId = req.user?.id;
-    if (!userId) {
-      const adminUser =
-        (await prisma.user.findFirst({
-          where: {
-            userRoles: {
-              some: { role: { name: 'ADMINISTRADOR' } },
-            },
-          },
-        })) || (await prisma.user.findFirst());
-      userId = adminUser?.id ?? 1;
+    const { currencyId, code, rate, usdRate, eurRate, effectiveDate } =
+      req.body as RegisterCurrencyRateBody;
+
+    let targetCurrencyId: number | undefined = currencyId;
+    let targetRate: number | undefined = rate;
+
+    // Si no vino currencyId explícito, resolverlo de forma estricta por code o por usdRate/eurRate
+    if (targetCurrencyId === undefined) {
+      const allCurrencies = await prisma.currency.findMany();
+      const byCode = new Map(
+        allCurrencies.map((c) => [c.code.toUpperCase(), c])
+      );
+      const ves = byCode.get('VES') ?? byCode.get('VED');
+      const eur = byCode.get('EUR');
+
+      if (code !== undefined) {
+        const normalizedCode = code.trim().toUpperCase();
+        const found =
+          byCode.get(normalizedCode) ??
+          (normalizedCode === 'USD' ? ves : undefined);
+        if (!found) {
+          throw createHttpError(
+            `Moneda con código '${normalizedCode}' no encontrada`,
+            404,
+            'NOT_FOUND'
+          );
+        }
+        targetCurrencyId = found.id;
+      } else if (usdRate !== undefined) {
+        if (!ves) {
+          throw createHttpError(
+            'Moneda base VES/VED no encontrada en el catálogo',
+            404,
+            'NOT_FOUND'
+          );
+        }
+        targetCurrencyId = ves.id;
+        targetRate = usdRate;
+      } else if (eurRate !== undefined) {
+        if (!eur) {
+          throw createHttpError(
+            'Moneda EUR no encontrada en el catálogo',
+            404,
+            'NOT_FOUND'
+          );
+        }
+        targetCurrencyId = eur.id;
+        targetRate = eurRate;
+      }
     }
 
-    const effectiveDateObj = effectiveDate ? new Date(effectiveDate) : new Date();
+    if (targetCurrencyId === undefined || targetRate === undefined) {
+      res.status(400).json({
+        status: 'BAD_REQUEST',
+        message:
+          'Debe especificar el id o código de la moneda y una tasa de cambio válida',
+      });
+      return;
+    }
+
+    const effectiveDateObj = effectiveDate
+      ? new Date(`${effectiveDate}T00:00:00.000Z`)
+      : undefined;
 
     const exchange = await CurrencyService.registerRate({
       currencyId: targetCurrencyId,
       rate: targetRate,
-      effectiveDate: effectiveDateObj,
+      ...(effectiveDateObj ? { effectiveDate: effectiveDateObj } : {}),
       createdById: userId,
-    });
-
-    // Actualizar también el modelo Currency con Prisma
-    await prisma.currency.update({
-      where: { id: targetCurrencyId },
-      data: {},
     });
 
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');

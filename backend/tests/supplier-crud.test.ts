@@ -29,18 +29,27 @@ describe('Integración: CRUD de Proveedores con Protección Referencial y RBAC',
     });
     supplierWithOrdersId = supWithOrders.id;
 
+    // Resolver moneda y usuario existentes en BD para evitar FKs hardcodeadas
+    const [currency, creatorUser] = await Promise.all([
+      prisma.currency.findFirst({ orderBy: { id: 'asc' } }),
+      prisma.user.findFirst({ orderBy: { id: 'asc' } }),
+    ]);
+    if (!currency || !creatorUser) {
+      throw new Error('Se requiere al menos una moneda y un usuario en BD para supplier-crud.test.ts');
+    }
+
     // Crear orden asociada para simular historial de compras
     const testOrderNumber = `OC-TEST-REF-${Date.now()}`;
     await prisma.order.create({
       data: {
         orderNumber: testOrderNumber,
         supplierId: supplierWithOrdersId,
-        currencyId: 1,
+        currencyId: currency.id,
         exchangeRate: 1.0,
         subtotal: 100,
         taxTotal: 16,
         total: 116,
-        createdById: 1,
+        createdById: creatorUser.id,
       },
     });
 
@@ -62,14 +71,21 @@ describe('Integración: CRUD de Proveedores con Protección Referencial y RBAC',
 
   afterAll(async () => {
     // Limpieza de datos de prueba
-    await prisma.order.deleteMany({
-      where: { supplierId: supplierWithOrdersId },
-    });
-    await prisma.supplier.deleteMany({
-      where: {
-        id: { in: [supplierWithOrdersId, supplierWithoutOrdersId] },
-      },
-    });
+    if (supplierWithOrdersId) {
+      await prisma.order.deleteMany({
+        where: { supplierId: supplierWithOrdersId },
+      });
+    }
+    const idsToDelete = [supplierWithOrdersId, supplierWithoutOrdersId].filter(
+      (id): id is number => typeof id === 'number'
+    );
+    if (idsToDelete.length > 0) {
+      await prisma.supplier.deleteMany({
+        where: {
+          id: { in: idsToDelete },
+        },
+      });
+    }
   });
 
   describe('GET /api/suppliers/:id (Show)', () => {

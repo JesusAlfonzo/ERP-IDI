@@ -112,17 +112,26 @@ export const updateProject = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
+      return;
+    }
+
     const { title, description, researchLine, type, status, startDate, endDate } = req.body;
 
-    const project = await ResearchService.updateProject(Number(req.params.id), {
-      title: title ? String(title) : undefined,
-      description: description !== undefined ? String(description) : undefined,
-      researchLine: researchLine !== undefined ? String(researchLine) : undefined,
-      type: type ? (type as ResearchProjectType) : undefined,
-      status: status ? (status as ResearchProjectStatus) : undefined,
-      startDate: startDate !== undefined ? (startDate ? new Date(startDate) : null) : undefined,
-      endDate: endDate !== undefined ? (endDate ? new Date(endDate) : null) : undefined,
-    });
+    const project = await ResearchService.updateProject(
+      Number(req.params.id),
+      {
+        title: title ? String(title) : undefined,
+        description: description !== undefined ? (description === null ? null : String(description)) : undefined,
+        researchLine: researchLine !== undefined ? (researchLine === null ? null : String(researchLine)) : undefined,
+        type: type ? (type as ResearchProjectType) : undefined,
+        status: status ? (status as ResearchProjectStatus) : undefined,
+        startDate: startDate !== undefined ? (startDate ? new Date(startDate) : null) : undefined,
+        endDate: endDate !== undefined ? (endDate ? new Date(endDate) : null) : undefined,
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(200).json({
       status: 'SUCCESS',
@@ -144,23 +153,24 @@ export const addProjectMember = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const projectId = Number(req.params.id);
-    const { userId, role, canRequestMaterials, canRecordTrials } = req.body;
-
-    if (!userId || !role) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'userId y role son obligatorios',
-      });
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
       return;
     }
 
-    const member = await ResearchService.addMember(projectId, {
-      userId: Number(userId),
-      role: role as ResearchMemberRole,
-      canRequestMaterials: canRequestMaterials !== undefined ? Boolean(canRequestMaterials) : true,
-      canRecordTrials: canRecordTrials !== undefined ? Boolean(canRecordTrials) : true,
-    });
+    const projectId = Number(req.params.id);
+    const { userId, role, canRequestMaterials, canRecordTrials } = req.body;
+
+    const member = await ResearchService.addMember(
+      projectId,
+      {
+        userId: Number(userId),
+        role: role as ResearchMemberRole,
+        canRequestMaterials: canRequestMaterials !== undefined ? Boolean(canRequestMaterials) : true,
+        canRecordTrials: canRecordTrials !== undefined ? Boolean(canRecordTrials) : true,
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(201).json({
       status: 'SUCCESS',
@@ -178,16 +188,26 @@ export const updateProjectMember = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
+      return;
+    }
+
     const projectId = Number(req.params.id);
     const memberId = Number(req.params.memberId);
     const { role, canRequestMaterials, canRecordTrials, isActive } = req.body;
 
-    const member = await ResearchService.updateMember(projectId, memberId, {
-      role: role ? (role as ResearchMemberRole) : undefined,
-      canRequestMaterials: canRequestMaterials !== undefined ? Boolean(canRequestMaterials) : undefined,
-      canRecordTrials: canRecordTrials !== undefined ? Boolean(canRecordTrials) : undefined,
-      isActive: isActive !== undefined ? Boolean(isActive) : undefined,
-    });
+    const member = await ResearchService.updateMember(
+      projectId,
+      memberId,
+      {
+        role: role ? (role as ResearchMemberRole) : undefined,
+        canRequestMaterials: canRequestMaterials !== undefined ? Boolean(canRequestMaterials) : undefined,
+        canRecordTrials: canRecordTrials !== undefined ? Boolean(canRecordTrials) : undefined,
+        isActive: isActive !== undefined ? Boolean(isActive) : undefined,
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(200).json({
       status: 'SUCCESS',
@@ -205,10 +225,18 @@ export const removeProjectMember = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
+      return;
+    }
+
     const projectId = Number(req.params.id);
     const memberId = Number(req.params.memberId);
 
-    await ResearchService.removeMember(projectId, memberId);
+    await ResearchService.removeMember(projectId, memberId, {
+      userId: req.user.id,
+      roles: req.user.roles,
+    });
 
     res.status(200).json({
       status: 'SUCCESS',
@@ -564,14 +592,17 @@ export const createTrial = async (
       return;
     }
 
-    const trial = await ResearchService.createTrial({
-      projectId: Number(projectId),
-      executedById: req.user.id,
-      trialDate: trialDate ? new Date(trialDate) : new Date(),
-      title: String(title),
-      objective: objective ? String(objective) : null,
-      notes: notes ? String(notes) : null,
-    });
+    const trial = await ResearchService.createTrial(
+      {
+        projectId: Number(projectId),
+        executedById: req.user.id,
+        trialDate: trialDate ? new Date(trialDate) : new Date(),
+        title: String(title),
+        objective: objective ? String(objective) : null,
+        notes: notes ? String(notes) : null,
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(201).json({
       status: 'SUCCESS',
@@ -589,15 +620,12 @@ export const recordTrialExecution = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { totalSamplesTested, notes, consumptions } = req.body;
-
-    if (!Array.isArray(consumptions) || consumptions.length === 0) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'consumptions debe ser una lista de reactivos consumidos',
-      });
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
       return;
     }
+
+    const { totalSamplesTested, notes, consumptions } = req.body;
 
     const completedTrial = await ResearchService.recordTrialExecution(
       Number(req.params.id),
@@ -629,7 +657,8 @@ export const recordTrialExecution = async (
               ? Number(c.externalCalibratorPhysicalRemainingUses)
               : null,
         })),
-      }
+      },
+      { userId: req.user.id, roles: req.user.roles }
     );
 
     res.status(200).json({
@@ -712,17 +741,20 @@ export const createFinding = async (
       return;
     }
 
-    const finding = await ResearchService.createFinding({
-      projectId: Number(projectId),
-      trialId: trialId ? Number(trialId) : null,
-      recordedById: req.user.id,
-      title: String(title),
-      findingType: findingType as ResearchFindingType,
-      summary: String(summary),
-      conclusion: conclusion ? String(conclusion) : null,
-      attachmentUrl: attachmentUrl ? String(attachmentUrl) : null,
-      isPublished: Boolean(isPublished),
-    });
+    const finding = await ResearchService.createFinding(
+      {
+        projectId: Number(projectId),
+        trialId: trialId ? Number(trialId) : null,
+        recordedById: req.user.id,
+        title: String(title),
+        findingType: findingType as ResearchFindingType,
+        summary: String(summary),
+        conclusion: conclusion ? String(conclusion) : null,
+        attachmentUrl: attachmentUrl ? String(attachmentUrl) : null,
+        isPublished: Boolean(isPublished),
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(201).json({
       status: 'SUCCESS',
@@ -740,16 +772,25 @@ export const updateFinding = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    if (!req.user?.id) {
+      res.status(401).json({ status: 'UNAUTHORIZED', message: 'Usuario no autenticado' });
+      return;
+    }
+
     const { title, findingType, summary, conclusion, attachmentUrl, isPublished } = req.body;
 
-    const finding = await ResearchService.updateFinding(Number(req.params.id), {
-      title: title ? String(title) : undefined,
-      findingType: findingType ? (findingType as ResearchFindingType) : undefined,
-      summary: summary ? String(summary) : undefined,
-      conclusion: conclusion !== undefined ? String(conclusion) : undefined,
-      attachmentUrl: attachmentUrl !== undefined ? String(attachmentUrl) : undefined,
-      isPublished: isPublished !== undefined ? Boolean(isPublished) : undefined,
-    });
+    const finding = await ResearchService.updateFinding(
+      Number(req.params.id),
+      {
+        title: title ? String(title) : undefined,
+        findingType: findingType ? (findingType as ResearchFindingType) : undefined,
+        summary: summary ? String(summary) : undefined,
+        conclusion: conclusion !== undefined ? (conclusion === null ? null : String(conclusion)) : undefined,
+        attachmentUrl: attachmentUrl !== undefined ? (attachmentUrl === null ? null : String(attachmentUrl)) : undefined,
+        isPublished: isPublished !== undefined ? Boolean(isPublished) : undefined,
+      },
+      { userId: req.user.id, roles: req.user.roles }
+    );
 
     res.status(200).json({
       status: 'SUCCESS',

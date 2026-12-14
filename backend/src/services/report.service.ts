@@ -13,6 +13,21 @@ import {
   StockOwnership,
   Prisma,
 } from '@prisma/client';
+import { parseReportDate } from '../schemas/report.schema.js';
+
+function createReportError(
+  message: string,
+  statusCode: number,
+  status: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status: string;
+  };
+  err.statusCode = statusCode;
+  err.status = status;
+  return err;
+}
 
 export interface CustomReportFilter {
   reportType?:
@@ -1588,23 +1603,39 @@ export class ReportService {
   static async getCostRealByExam(filter?: {
     startDate?: Date | string;
     endDate?: Date | string;
+    examId?: number;
     labExamId?: number;
+    labAreaId?: number;
+    allowedAreaIds?: number[];
   }) {
     const where: any = {
       status: LabWeeklyRunStatus.CLOSED_RECONCILED,
     };
 
-    if (filter?.labExamId) {
-      where.labExamId = Number(filter.labExamId);
+    const effectiveExamId = filter?.examId ?? filter?.labExamId;
+    if (effectiveExamId) {
+      where.labExamId = Number(effectiveExamId);
+    }
+
+    if (filter?.labAreaId) {
+      where.labAreaId = Number(filter.labAreaId);
+    } else if (filter?.allowedAreaIds) {
+      where.labAreaId = { in: filter.allowedAreaIds };
     }
 
     if (filter?.startDate || filter?.endDate) {
-      where.weekStartDate = {
-        ...(filter?.startDate ? { gte: new Date(filter.startDate) } : {}),
-      };
-      where.weekEndDate = {
-        ...(filter?.endDate ? { lte: new Date(filter.endDate) } : {}),
-      };
+      if (filter?.startDate) {
+        const start = parseReportDate(filter.startDate, false);
+        if (start) {
+          where.weekStartDate = { gte: start };
+        }
+      }
+      if (filter?.endDate) {
+        const end = parseReportDate(filter.endDate, true);
+        if (end) {
+          where.weekEndDate = { lte: end };
+        }
+      }
     }
 
     const runs = await prisma.labWeeklyRun.findMany({
@@ -1709,7 +1740,8 @@ export class ReportService {
       filter: {
         startDate: filter?.startDate ?? null,
         endDate: filter?.endDate ?? null,
-        labExamId: filter?.labExamId ?? null,
+        labExamId: effectiveExamId ?? null,
+        labAreaId: filter?.labAreaId ?? null,
       },
       summary: {
         totalExamsEvaluated: exams.length,
@@ -1730,23 +1762,44 @@ export class ReportService {
     startDate?: Date | string;
     endDate?: Date | string;
     labAreaId?: number;
+    allowedAreaIds?: number[];
   }) {
+    const areaWhere: Prisma.LabAreaWhereInput = {};
+    if (filter?.labAreaId) {
+      areaWhere.id = Number(filter.labAreaId);
+    } else if (filter?.allowedAreaIds) {
+      areaWhere.id = { in: filter.allowedAreaIds };
+    }
+
     const areas = await prisma.labArea.findMany({
-      where: {
-        ...(filter?.labAreaId ? { id: Number(filter.labAreaId) } : {}),
-      },
+      where: areaWhere,
       orderBy: { name: 'asc' },
     });
 
+    const parsedStart = filter?.startDate
+      ? parseReportDate(filter.startDate, false)
+      : null;
+    const parsedEnd = filter?.endDate
+      ? parseReportDate(filter.endDate, true)
+      : null;
+
     const dateFilterRuns: any = {};
-    if (filter?.startDate || filter?.endDate) {
-      dateFilterRuns.weekStartDate = {
-        ...(filter?.startDate ? { gte: new Date(filter.startDate) } : {}),
-      };
-      dateFilterRuns.weekEndDate = {
-        ...(filter?.endDate ? { lte: new Date(filter.endDate) } : {}),
-      };
+    if (parsedStart) {
+      dateFilterRuns.weekStartDate = { gte: parsedStart };
     }
+    if (parsedEnd) {
+      dateFilterRuns.weekEndDate = { lte: parsedEnd };
+    }
+
+    const auditDateFilter: Prisma.LabConsumptionAuditLogWhereInput =
+      parsedStart || parsedEnd
+        ? {
+            createdAt: {
+              ...(parsedStart ? { gte: parsedStart } : {}),
+              ...(parsedEnd ? { lte: parsedEnd } : {}),
+            },
+          }
+        : {};
 
     let overallClinicalExpenditure = new Prisma.Decimal(0);
     let overallResearchExpenditure = new Prisma.Decimal(0);
@@ -1803,21 +1856,11 @@ export class ReportService {
         activeUnitsEstimatedValue = activeUnitsEstimatedValue.add(val);
       }
 
-      // 3. Investigación vinculada o ejecutada
-      // Consumo de materiales en ensayos de investigación (LabConsumptionAuditLog)
-      const auditDateFilter =
-        filter?.startDate || filter?.endDate
-          ? {
-              createdAt: {
-                ...(filter?.startDate ? { gte: new Date(filter.startDate) } : {}),
-                ...(filter?.endDate ? { lte: new Date(filter.endDate) } : {}),
-              },
-            }
-          : {};
-
+      // 3. Investigación vinculada específicamente a esta área
       const researchAuditLogs = await prisma.labConsumptionAuditLog.findMany({
         where: {
           researchTrialId: { not: null },
+          labAreaId: area.id,
           ...auditDateFilter,
         },
       });
@@ -1855,6 +1898,20 @@ export class ReportService {
         },
         totalOperatingCost: Number(clinicalAreaCost.add(researchMaterialsCost).toFixed(4)),
       });
+    }
+
+    // Si es vista global (sin filtro de área), incluir una sola vez consumos de investigación sin área asignada
+    if (!filter?.labAreaId && !filter?.allowedAreaIds) {
+      const unassignedResearchLogs = await prisma.labConsumptionAuditLog.findMany({
+        where: {
+          researchTrialId: { not: null },
+          labAreaId: null,
+          ...auditDateFilter,
+        },
+      });
+      for (const log of unassignedResearchLogs) {
+        overallResearchExpenditure = overallResearchExpenditure.add(log.costImpact);
+      }
     }
 
     return {
@@ -1997,22 +2054,63 @@ export class ReportService {
     });
 
     if (!batches || batches.length === 0) {
-      throw new Error('No se encontró información de trazabilidad para el criterio especificado');
+      throw createReportError(
+        'No se encontró información de trazabilidad para el criterio especificado',
+        404,
+        'NOT_FOUND'
+      );
     }
 
     const batch = batches[0];
     if (!batch) {
-      throw new Error('No se encontró información de trazabilidad para el criterio especificado');
+      throw createReportError(
+        'No se encontró información de trazabilidad para el criterio especificado',
+        404,
+        'NOT_FOUND'
+      );
     }
 
-    // 1. Lo que se pidió (Requisiciones y Órdenes)
+    // 1. Lo que se pidió (Requisiciones y Órdenes) — consolidado por orderId para evitar duplicados en recepciones parciales
     const procurementMovements = batch.movementItems.filter(
       (m) => m.stockMovement.order !== null
     );
 
-    const procurement = procurementMovements.map((pm) => {
+    const procurementByOrder = new Map<
+      string,
+      {
+        orderId: bigint;
+        orderNumber: string;
+        orderStatus: OrderStatus;
+        supplierName: string;
+        supplierTaxId: string | null;
+        requisitionNumber: string | null;
+        requisitionJustification: string | null;
+        currency: string;
+        unitPricePaid: Prisma.Decimal | null;
+        quantityOrdered: Prisma.Decimal;
+        invoices: {
+          invoiceNumber: string;
+          issueDate: Date;
+          totalAmount: Prisma.Decimal;
+        }[];
+        payments: {
+          method: string;
+          amountPaid: Prisma.Decimal;
+          paymentDate: Date;
+        }[];
+      }
+    >();
+
+    for (const pm of procurementMovements) {
       const order = pm.stockMovement.order!;
-      return {
+      const key = order.id.toString();
+      const existing = procurementByOrder.get(key);
+      if (existing) {
+        existing.quantityOrdered = existing.quantityOrdered.add(pm.quantity);
+        continue;
+      }
+
+      procurementByOrder.set(key, {
         orderId: order.id,
         orderNumber: order.orderNumber,
         orderStatus: order.status,
@@ -2022,7 +2120,7 @@ export class ReportService {
         requisitionJustification: order.requisition?.justification || null,
         currency: order.currency,
         unitPricePaid: pm.unitCost,
-        quantityOrdered: pm.quantity,
+        quantityOrdered: new Prisma.Decimal(pm.quantity),
         invoices: order.invoices.map((inv) => ({
           invoiceNumber: inv.invoiceNumber,
           issueDate: inv.invoiceDate,
@@ -2033,8 +2131,10 @@ export class ReportService {
           amountPaid: p.amountPaid,
           paymentDate: p.paymentDate,
         })),
-      };
-    });
+      });
+    }
+
+    const procurement = Array.from(procurementByOrder.values());
 
     // 2. Lo que se compró / recibió en almacén central
     const warehouseReception = {

@@ -287,7 +287,14 @@ describe('Integración: Preórdenes de Compra y Soporte Fiscal SENIAT', () => {
     // Multiplier debe ser 50.0
     expect(Number(taxableOrderItem!.multiplier)).toBe(50.0);
 
-    // Recibir 2 cajas del producto gravable
+    // Marcar la orden como ENVIADA antes de recibir mercancía física (regla de negocio)
+    const sendRes = await request(app)
+      .patch(`/api/orders/${order!.id}/send`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(sendRes.status).toBe(200);
+
+    // Recibir 2 cajas del producto gravable con lote único para idempotencia
+    const uniqueLotNumber = `LOTE-BOX-TEST-${Date.now()}`;
     const receiveRes = await request(app)
       .post(`/api/orders/${order!.id}/receive`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -297,7 +304,7 @@ describe('Integración: Preórdenes de Compra y Soporte Fiscal SENIAT', () => {
           {
             orderItemId: Number(taxableOrderItem!.id),
             quantityReceived: 2, // 2 Cajas
-            lotNumber: 'LOTE-BOX-TEST-1',
+            lotNumber: uniqueLotNumber,
             expirationDate: new Date('2028-12-31').toISOString(),
             locationId: testLocation.id,
           },
@@ -310,7 +317,7 @@ describe('Integración: Preórdenes de Compra y Soporte Fiscal SENIAT', () => {
     const batch = await prisma.stockBatch.findFirst({
       where: {
         productId: taxableProduct.id,
-        lotNumber: 'LOTE-BOX-TEST-1',
+        lotNumber: uniqueLotNumber,
       },
     });
     expect(batch).toBeDefined();

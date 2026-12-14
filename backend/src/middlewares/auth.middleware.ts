@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { prisma } from '../config/prisma.js';
 import type { AuthUserPayload } from '../types/express.js';
 import { TokenRevocationService } from '../services/token-revocation.service.js';
 
@@ -12,7 +13,7 @@ export const authenticateJWT = async (
 ): Promise<void> => {
   const authHeader = req.headers.authorization;
 
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if (!authHeader) {
     res.status(401).json({
       status: 'UNAUTHORIZED',
       message: 'Token de autorización ausente o inválido',
@@ -21,9 +22,7 @@ export const authenticateJWT = async (
   }
 
   const parts = authHeader.split(' ');
-  const token = parts[1];
-
-  if (!token) {
+  if (parts.length !== 2 || parts[0] !== 'Bearer' || !parts[1]) {
     res.status(401).json({
       status: 'UNAUTHORIZED',
       message: 'Token de autorización con formato incorrecto',
@@ -31,14 +30,31 @@ export const authenticateJWT = async (
     return;
   }
 
+  const token = parts[1];
+
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as unknown as AuthUserPayload;
+    const decoded = jwt.verify(token, JWT_SECRET, {
+      algorithms: ['HS256'],
+    }) as unknown as AuthUserPayload;
 
     const revoked = await TokenRevocationService.isTokenRevoked(token, decoded);
     if (revoked) {
       res.status(401).json({
         status: 'UNAUTHORIZED',
         message: 'Sesión cerrada o token revocado',
+      });
+      return;
+    }
+
+    const dbUser = await prisma.user.findUnique({
+      where: { id: decoded.id },
+      select: { id: true, isActive: true },
+    });
+
+    if (!dbUser || !dbUser.isActive) {
+      res.status(401).json({
+        status: 'UNAUTHORIZED',
+        message: 'Usuario inactivo o no encontrado',
       });
       return;
     }

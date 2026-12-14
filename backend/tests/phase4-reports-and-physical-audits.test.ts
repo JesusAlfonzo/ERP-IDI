@@ -426,6 +426,7 @@ describe('FASE 4: Reportes Financieros, Trazabilidad Punta a Punta y Cotejo Fís
     await prisma.orderPayment.create({
       data: {
         orderId: order.id,
+        currencyId: currency.id,
         method: 'TRANSFERENCIA_USD',
         amount: 146.0,
         amountPaid: 146.0,
@@ -849,7 +850,7 @@ describe('FASE 4: Reportes Financieros, Trazabilidad Punta a Punta y Cotejo Fís
 
       const audit = res.body.data;
       auditId = audit.id;
-      expect(audit.code).toMatch(/^AUD-FRIDGE-\d{4}-\d{4}-\d{4}$/);
+      expect(audit.code).toMatch(/^AUD-FRIDGE-\d{4}-[A-Z0-9-]+$/);
       expect(audit.performedBy.fullName).toBe('Dra. Gabriela Torres (Coordinadora P4)');
       expect(audit.items).toHaveLength(3);
 

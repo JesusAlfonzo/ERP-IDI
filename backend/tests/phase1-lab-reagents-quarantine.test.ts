@@ -71,7 +71,7 @@ describe('FASE 1: Esquema Base, Conversión a Usos y Cuarentena Doble', () => {
       update: {},
       create: {
         username: 'bioanalista_test',
-        email: 'bioanalista@idi.ucv.ve',
+        email: 'bioanalista_test@idi.ucv.ve',
         passwordHash: 'dummy_hash',
         fullName: 'Lic. María Pérez',
         department: 'Inmunología',

@@ -27,10 +27,36 @@ import {
 } from '../controllers/research.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import {
+  validateParams,
+  validateQuery,
+  validateRequest,
+} from '../middlewares/validate.middleware.js';
+import {
+  ResearchIntIdParamSchema,
+  ResearchProjectMemberParamSchema,
+  ListProjectsQuerySchema,
+  CreateProjectSchema,
+  UpdateProjectSchema,
+  AddProjectMemberSchema,
+  UpdateProjectMemberSchema,
+  ListInvestorsQuerySchema,
+  CreateInvestorSchema,
+  ListInvestmentsQuerySchema,
+  RecordInvestmentSchema,
+  ListDonationsQuerySchema,
+  RecordDonationSchema,
+  ListTransfersQuerySchema,
+  TransferStockSchema,
+  ListTrialsQuerySchema,
+  CreateTrialSchema,
+  RecordTrialExecutionSchema,
+  ListFindingsQuerySchema,
+  CreateFindingSchema,
+  UpdateFindingSchema,
+} from '../schemas/research.schema.js';
 
 const router: Router = Router();
-
-router.use(authenticateJWT);
 
 const RESEARCH_ROLES = [
   'ADMINISTRADOR',
@@ -41,42 +67,74 @@ const RESEARCH_ROLES = [
   'BIOANALISTA',
 ];
 
+router.use(authenticateJWT);
+router.use(requireRoles(RESEARCH_ROLES));
+
 // 1. Proyectos de Investigación y Docencia
-router.get('/projects', getProjects);
-router.get('/projects/:id', getProjectById);
-router.post('/projects', requireRoles(RESEARCH_ROLES), createProject);
-router.put('/projects/:id', requireRoles(RESEARCH_ROLES), updateProject);
+router.get('/projects', validateQuery(ListProjectsQuerySchema), getProjects);
+router.get('/projects/:id', validateParams(ResearchIntIdParamSchema), getProjectById);
+router.post('/projects', validateRequest(CreateProjectSchema), createProject);
+router.put(
+  '/projects/:id',
+  validateParams(ResearchIntIdParamSchema),
+  validateRequest(UpdateProjectSchema),
+  updateProject
+);
 
 // 2. Miembros de Proyectos
-router.post('/projects/:id/members', requireRoles(RESEARCH_ROLES), addProjectMember);
-router.put('/projects/:id/members/:memberId', requireRoles(RESEARCH_ROLES), updateProjectMember);
-router.delete('/projects/:id/members/:memberId', requireRoles(RESEARCH_ROLES), removeProjectMember);
+router.post(
+  '/projects/:id/members',
+  validateParams(ResearchIntIdParamSchema),
+  validateRequest(AddProjectMemberSchema),
+  addProjectMember
+);
+router.put(
+  '/projects/:id/members/:memberId',
+  validateParams(ResearchProjectMemberParamSchema),
+  validateRequest(UpdateProjectMemberSchema),
+  updateProjectMember
+);
+router.delete(
+  '/projects/:id/members/:memberId',
+  validateParams(ResearchProjectMemberParamSchema),
+  removeProjectMember
+);
 
 // 3. Inversores y Aportes Financieros
-router.get('/investors', getInvestors);
-router.get('/investors/:id', getInvestorById);
-router.post('/investors', requireRoles(RESEARCH_ROLES), createInvestor);
-router.get('/investments', getInvestments);
-router.post('/investments', requireRoles(RESEARCH_ROLES), recordInvestment);
+router.get('/investors', validateQuery(ListInvestorsQuerySchema), getInvestors);
+router.get('/investors/:id', validateParams(ResearchIntIdParamSchema), getInvestorById);
+router.post('/investors', validateRequest(CreateInvestorSchema), createInvestor);
+router.get('/investments', validateQuery(ListInvestmentsQuerySchema), getInvestments);
+router.post('/investments', validateRequest(RecordInvestmentSchema), recordInvestment);
 
 // 4. Donaciones en Especie
-router.get('/donations', getDonations);
-router.post('/donations', requireRoles(RESEARCH_ROLES), recordDonation);
+router.get('/donations', validateQuery(ListDonationsQuerySchema), getDonations);
+router.post('/donations', validateRequest(RecordDonationSchema), recordDonation);
 
 // 5. Cesiones y Traspasos de Stock
-router.get('/transfers', getStockTransfers);
-router.post('/transfers', requireRoles(RESEARCH_ROLES), transferStock);
+router.get('/transfers', validateQuery(ListTransfersQuerySchema), getStockTransfers);
+router.post('/transfers', validateRequest(TransferStockSchema), transferStock);
 
 // 6. Ensayos Experimentales
-router.get('/trials', getTrials);
-router.get('/trials/:id', getTrialById);
-router.post('/trials', requireRoles(RESEARCH_ROLES), createTrial);
-router.post('/trials/:id/execute', requireRoles(RESEARCH_ROLES), recordTrialExecution);
+router.get('/trials', validateQuery(ListTrialsQuerySchema), getTrials);
+router.get('/trials/:id', validateParams(ResearchIntIdParamSchema), getTrialById);
+router.post('/trials', validateRequest(CreateTrialSchema), createTrial);
+router.post(
+  '/trials/:id/execute',
+  validateParams(ResearchIntIdParamSchema),
+  validateRequest(RecordTrialExecutionSchema),
+  recordTrialExecution
+);
 
 // 7. Resultados Obtenidos e Hitos
-router.get('/findings', getFindings);
-router.get('/findings/:id', getFindingById);
-router.post('/findings', requireRoles(RESEARCH_ROLES), createFinding);
-router.put('/findings/:id', requireRoles(RESEARCH_ROLES), updateFinding);
+router.get('/findings', validateQuery(ListFindingsQuerySchema), getFindings);
+router.get('/findings/:id', validateParams(ResearchIntIdParamSchema), getFindingById);
+router.post('/findings', validateRequest(CreateFindingSchema), createFinding);
+router.put(
+  '/findings/:id',
+  validateParams(ResearchIntIdParamSchema),
+  validateRequest(UpdateFindingSchema),
+  updateFinding
+);
 
 export default router;

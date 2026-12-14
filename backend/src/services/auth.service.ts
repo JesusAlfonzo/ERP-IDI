@@ -9,6 +9,20 @@ import { RealtimeService } from './realtime.service.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'jwt_default_secret_key';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '365d';
 
+function createAuthError(
+  message: string,
+  statusCode: number,
+  status: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status: string;
+  };
+  err.statusCode = statusCode;
+  err.status = status;
+  return err;
+}
+
 export class AuthService {
   static async changePassword(
     userId: number,
@@ -16,9 +30,37 @@ export class AuthService {
     newPassword: string
   ) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (!user || !(await bcrypt.compare(currentPassword, user.passwordHash))) {
-      throw new Error('La contraseña actual no es válida');
+    if (!user || !user.isActive) {
+      throw createAuthError(
+        'Usuario inactivo o no encontrado',
+        401,
+        'UNAUTHORIZED'
+      );
     }
+
+    const isCurrentValid = await bcrypt.compare(
+      currentPassword,
+      user.passwordHash
+    );
+    if (!isCurrentValid) {
+      throw createAuthError(
+        'La contraseña actual no es válida',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+
+    if (
+      currentPassword === newPassword ||
+      (await bcrypt.compare(newPassword, user.passwordHash))
+    ) {
+      throw createAuthError(
+        'La nueva contraseña debe ser diferente a la contraseña actual',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await prisma.user.update({ where: { id: userId }, data: { passwordHash } });
     await TokenRevocationService.revokeAllUserTokens(userId);
@@ -33,9 +75,13 @@ export class AuthService {
   }
 
   static async login(identifier: string, pass: string) {
+    const normalizedIdentifier = identifier.trim();
     const user = await prisma.user.findFirst({
       where: {
-        OR: [{ email: identifier }, { username: identifier }],
+        OR: [
+          { email: normalizedIdentifier },
+          { username: normalizedIdentifier },
+        ],
       },
       include: {
         userRoles: {
@@ -46,17 +92,13 @@ export class AuthService {
       },
     });
 
-    if (!user) {
-      throw new Error('Credenciales inválidas');
-    }
-
-    if (!user.isActive) {
-      throw new Error('Usuario deshabilitado. Contacte a soporte.');
+    if (!user || !user.isActive) {
+      throw createAuthError('Credenciales inválidas', 401, 'UNAUTHORIZED');
     }
 
     const isPasswordValid = await bcrypt.compare(pass, user.passwordHash);
     if (!isPasswordValid) {
-      throw new Error('Credenciales inválidas');
+      throw createAuthError('Credenciales inválidas', 401, 'UNAUTHORIZED');
     }
 
     const roles = user.userRoles.map((ur) => ur.role.name);
@@ -68,9 +110,11 @@ export class AuthService {
       department: user.department,
       roles,
       jti: crypto.randomUUID(),
+      iatMs: Date.now(),
     };
 
     const token = jwt.sign(payload, JWT_SECRET, {
+      algorithm: 'HS256',
       expiresIn: JWT_EXPIRES_IN,
     } as SignOptions);
 
@@ -111,8 +155,12 @@ export class AuthService {
       },
     });
 
-    if (!user) {
-      throw new Error('Usuario no encontrado');
+    if (!user || !user.isActive) {
+      throw createAuthError(
+        'Usuario inactivo o no encontrado',
+        401,
+        'UNAUTHORIZED'
+      );
     }
 
     return {

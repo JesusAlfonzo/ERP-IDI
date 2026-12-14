@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { prisma } from '../config/prisma.js';
 import {
   ResearchProjectType,
@@ -150,18 +151,104 @@ export interface UpdateFindingDTO {
   isPublished?: boolean;
 }
 
+export interface ResearchActor {
+  userId: number;
+  roles: string[];
+}
+
+function createHttpError(statusCode: number, message: string): Error {
+  const error = new Error(message) as Error & { statusCode: number };
+  error.statusCode = statusCode;
+  return error;
+}
+
+function isExpiredDate(date: Date | null | undefined): boolean {
+  if (!date) return false;
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return false;
+  const now = new Date();
+  const startOfTodayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dateUtc = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
+  return dateUtc < startOfTodayUtc;
+}
+
+function assertProjectIsMutable(project: { status: ResearchProjectStatus; code?: string }): void {
+  if (
+    project.status === ResearchProjectStatus.COMPLETED ||
+    project.status === ResearchProjectStatus.CANCELLED
+  ) {
+    throw createHttpError(
+      409,
+      `No se permiten operaciones sobre el proyecto ${project.code ?? ''} porque se encuentra en estado ${project.status}`.trim()
+    );
+  }
+}
+
+async function assertProjectAccess(
+  tx: Prisma.TransactionClient | typeof prisma,
+  projectId: number,
+  actor?: ResearchActor,
+  options?: { requireCanRecordTrials?: boolean }
+): Promise<void> {
+  if (!actor) return;
+  if (actor.roles.includes('ADMINISTRADOR')) return;
+
+  const member = await tx.researchProjectMember.findUnique({
+    where: {
+      projectId_userId: {
+        projectId,
+        userId: actor.userId,
+      },
+    },
+  });
+
+  if (!member || !member.isActive) {
+    throw createHttpError(
+      403,
+      'El usuario no es miembro activo de este proyecto de investigación'
+    );
+  }
+
+  if (options?.requireCanRecordTrials && !member.canRecordTrials) {
+    throw createHttpError(
+      403,
+      'El usuario no posee permisos para registrar o ejecutar ensayos en este proyecto'
+    );
+  }
+}
+
 export class ResearchService {
   // ==========================================
   // 1. PROYECTOS DE INVESTIGACIÓN Y DOCENCIA
   // ==========================================
 
   static async createProject(data: CreateProjectDTO) {
+    const parsedStart = data.startDate ? new Date(data.startDate) : null;
+    const parsedEnd = data.endDate ? new Date(data.endDate) : null;
+    if (parsedStart && parsedEnd && parsedStart.getTime() > parsedEnd.getTime()) {
+      throw createHttpError(
+        400,
+        'La fecha de finalización (endDate) no puede ser anterior a la fecha de inicio (startDate)'
+      );
+    }
+
     return prisma.$transaction(async (tx) => {
+      if (data.principalInvestigatorId) {
+        const piUser = await tx.user.findUnique({
+          where: { id: data.principalInvestigatorId },
+          select: { id: true },
+        });
+        if (!piUser) {
+          throw createHttpError(404, 'Investigador principal no encontrado');
+        }
+      }
+
       const currentYear = new Date().getFullYear();
       const count = await tx.researchProject.count();
+      const randSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
       const code =
         data.code?.trim() ||
-        `PRJ-${currentYear}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+        `PRJ-${currentYear}-${String(count + 1).padStart(4, '0')}-${randSuffix}`;
 
       const project = await tx.researchProject.create({
         data: {
@@ -171,8 +258,8 @@ export class ResearchService {
           researchLine: data.researchLine?.trim() ?? null,
           type: data.type,
           status: data.status ?? ResearchProjectStatus.FORMULATION,
-          startDate: data.startDate ? new Date(data.startDate) : null,
-          endDate: data.endDate ? new Date(data.endDate) : null,
+          startDate: parsedStart,
+          endDate: parsedEnd,
           totalInvestedFunds: 0,
           spentFunds: 0,
           remainingFunds: 0,
@@ -316,13 +403,41 @@ export class ResearchService {
     });
 
     if (!project) {
-      throw new Error('Proyecto de investigación no encontrado');
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
     }
 
     return project;
   }
 
-  static async updateProject(id: number, data: UpdateProjectDTO) {
+  static async updateProject(id: number, data: UpdateProjectDTO, actor?: ResearchActor) {
+    const existing = await prisma.researchProject.findUnique({ where: { id } });
+    if (!existing) {
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    }
+
+    assertProjectIsMutable(existing);
+    await assertProjectAccess(prisma, id, actor);
+
+    const nextStart =
+      data.startDate !== undefined
+        ? data.startDate
+          ? new Date(data.startDate)
+          : null
+        : existing.startDate;
+    const nextEnd =
+      data.endDate !== undefined
+        ? data.endDate
+          ? new Date(data.endDate)
+          : null
+        : existing.endDate;
+
+    if (nextStart && nextEnd && nextStart.getTime() > nextEnd.getTime()) {
+      throw createHttpError(
+        400,
+        'La fecha de finalización (endDate) no puede ser anterior a la fecha de inicio (startDate)'
+      );
+    }
+
     return prisma.researchProject.update({
       where: { id },
       data: {
@@ -331,12 +446,8 @@ export class ResearchService {
         ...(data.researchLine !== undefined ? { researchLine: data.researchLine } : {}),
         ...(data.type ? { type: data.type } : {}),
         ...(data.status ? { status: data.status } : {}),
-        ...(data.startDate !== undefined
-          ? { startDate: data.startDate ? new Date(data.startDate) : null }
-          : {}),
-        ...(data.endDate !== undefined
-          ? { endDate: data.endDate ? new Date(data.endDate) : null }
-          : {}),
+        ...(data.startDate !== undefined ? { startDate: nextStart } : {}),
+        ...(data.endDate !== undefined ? { endDate: nextEnd } : {}),
       },
       include: {
         members: {
@@ -350,7 +461,22 @@ export class ResearchService {
   // 2. MIEMBROS Y RESPONSABLES
   // ==========================================
 
-  static async addMember(projectId: number, data: AddMemberDTO) {
+  static async addMember(projectId: number, data: AddMemberDTO, actor?: ResearchActor) {
+    const project = await prisma.researchProject.findUnique({ where: { id: projectId } });
+    if (!project) {
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    }
+    assertProjectIsMutable(project);
+    await assertProjectAccess(prisma, projectId, actor);
+
+    const user = await prisma.user.findUnique({
+      where: { id: data.userId },
+      select: { id: true },
+    });
+    if (!user) {
+      throw createHttpError(404, 'Usuario a asignar no encontrado');
+    }
+
     return prisma.researchProjectMember.create({
       data: {
         projectId,
@@ -366,7 +492,26 @@ export class ResearchService {
     });
   }
 
-  static async updateMember(projectId: number, memberId: number, data: UpdateMemberDTO) {
+  static async updateMember(
+    projectId: number,
+    memberId: number,
+    data: UpdateMemberDTO,
+    actor?: ResearchActor
+  ) {
+    const project = await prisma.researchProject.findUnique({ where: { id: projectId } });
+    if (!project) {
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    }
+    assertProjectIsMutable(project);
+    await assertProjectAccess(prisma, projectId, actor);
+
+    const existingMember = await prisma.researchProjectMember.findFirst({
+      where: { id: memberId, projectId },
+    });
+    if (!existingMember) {
+      throw createHttpError(404, 'Miembro no encontrado en el proyecto indicado');
+    }
+
     return prisma.researchProjectMember.update({
       where: { id: memberId },
       data: {
@@ -381,7 +526,21 @@ export class ResearchService {
     });
   }
 
-  static async removeMember(projectId: number, memberId: number) {
+  static async removeMember(projectId: number, memberId: number, actor?: ResearchActor) {
+    const project = await prisma.researchProject.findUnique({ where: { id: projectId } });
+    if (!project) {
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    }
+    assertProjectIsMutable(project);
+    await assertProjectAccess(prisma, projectId, actor);
+
+    const existingMember = await prisma.researchProjectMember.findFirst({
+      where: { id: memberId, projectId },
+    });
+    if (!existingMember) {
+      throw createHttpError(404, 'Miembro no encontrado en el proyecto indicado');
+    }
+
     return prisma.researchProjectMember.delete({
       where: { id: memberId },
     });
@@ -436,28 +595,45 @@ export class ResearchService {
         donations: { include: { project: true } },
       },
     });
-    if (!investor) throw new Error('Inversor no encontrado');
+    if (!investor) throw createHttpError(404, 'Inversor no encontrado');
     return investor;
   }
 
   static async recordInvestment(data: RecordInvestmentDTO) {
-    if (data.amount <= 0) {
-      throw new Error('El monto de inversión debe ser mayor a cero');
+    if (!Number.isFinite(data.amount) || data.amount <= 0) {
+      throw createHttpError(400, 'El monto de inversión debe ser mayor a cero');
     }
 
     return prisma.$transaction(async (tx) => {
       const project = await tx.researchProject.findUnique({
         where: { id: data.projectId },
       });
-      if (!project) throw new Error('Proyecto de investigación no encontrado');
+      if (!project) throw createHttpError(404, 'Proyecto de investigación no encontrado');
+      assertProjectIsMutable(project);
 
       const investor = await tx.researchInvestor.findUnique({
         where: { id: data.investorId },
       });
-      if (!investor) throw new Error('Inversor no encontrado');
+      if (!investor) throw createHttpError(404, 'Inversor no encontrado');
+      if (!investor.isActive) {
+        throw createHttpError(409, 'El inversor se encuentra inactivo y no puede registrar aportes');
+      }
+
+      const currencyCode = (data.currency ?? 'USD').trim().toUpperCase();
+      const currencyExists = await tx.currency.findUnique({
+        where: { code: currencyCode },
+        select: { id: true, code: true },
+      });
+      if (!currencyExists) {
+        throw createHttpError(
+          400,
+          `La moneda "${currencyCode}" no existe en el catálogo de monedas del sistema`
+        );
+      }
 
       const count = await tx.researchInvestment.count();
-      const code = `INV-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+      const randSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const code = `INV-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${randSuffix}`;
 
       const investment = await tx.researchInvestment.create({
         data: {
@@ -465,7 +641,7 @@ export class ResearchService {
           projectId: data.projectId,
           investorId: data.investorId,
           amount: new Prisma.Decimal(data.amount),
-          currency: data.currency ?? 'USD',
+          currency: currencyExists.code,
           investmentDate: data.investmentDate ? new Date(data.investmentDate) : new Date(),
           purposeNotes: data.purposeNotes?.trim() ?? null,
         },
@@ -508,22 +684,46 @@ export class ResearchService {
 
   static async recordDonation(data: RecordDonationDTO) {
     if (!data.items || data.items.length === 0) {
-      throw new Error('La donación debe contener al menos un ítem o reactivo');
+      throw createHttpError(400, 'La donación debe contener al menos un ítem o reactivo');
     }
 
     return prisma.$transaction(async (tx) => {
       const project = await tx.researchProject.findUnique({
         where: { id: data.projectId },
       });
-      if (!project) throw new Error('Proyecto de investigación no encontrado');
+      if (!project) throw createHttpError(404, 'Proyecto de investigación no encontrado');
+      assertProjectIsMutable(project);
 
       const investor = await tx.researchInvestor.findUnique({
         where: { id: data.investorId },
       });
-      if (!investor) throw new Error('Inversor o ente donante no encontrado');
+      if (!investor) throw createHttpError(404, 'Inversor o ente donante no encontrado');
+      if (!investor.isActive) {
+        throw createHttpError(409, 'El inversor o ente donante se encuentra inactivo');
+      }
+
+      const targetLocationId = data.locationId ?? 1;
+      const location = await tx.location.findUnique({
+        where: { id: targetLocationId },
+        select: { id: true },
+      });
+      if (!location) {
+        throw createHttpError(404, `Ubicación ${targetLocationId} no encontrada`);
+      }
+
+      if (data.fridgeId !== undefined && data.fridgeId !== null) {
+        const fridge = await tx.fridge.findUnique({
+          where: { id: data.fridgeId },
+          select: { id: true },
+        });
+        if (!fridge) {
+          throw createHttpError(404, `Nevera ${data.fridgeId} no encontrada`);
+        }
+      }
 
       const count = await tx.researchDonation.count();
-      const code = `DON-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+      const randSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const code = `DON-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${randSuffix}`;
 
       const donation = await tx.researchDonation.create({
         data: {
@@ -537,13 +737,27 @@ export class ResearchService {
       });
 
       for (const item of data.items) {
+        if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+          throw createHttpError(400, 'La cantidad donada debe ser un entero mayor a cero');
+        }
+        if (!Number.isFinite(item.estimatedUnitValue) || item.estimatedUnitValue < 0) {
+          throw createHttpError(400, 'El valor unitario estimado no puede ser negativo');
+        }
+        const parsedExp = item.expirationDate ? new Date(item.expirationDate) : null;
+        if (parsedExp && isExpiredDate(parsedExp)) {
+          throw createHttpError(
+            400,
+            `No se pueden ingresar productos vencidos en donaciones (lote ${item.lotNumber})`
+          );
+        }
+
         const prodId = BigInt(item.productId);
         const product = await tx.product.findUnique({
           where: { id: prodId },
         });
 
         if (!product) {
-          throw new Error(`Producto ${item.productId} no encontrado`);
+          throw createHttpError(404, `Producto ${item.productId} no encontrado`);
         }
 
         const yieldPerUnit =
@@ -558,11 +772,11 @@ export class ResearchService {
         const batch = await tx.stockBatch.create({
           data: {
             productId: prodId,
-            locationId: data.locationId ?? 1,
+            locationId: targetLocationId,
             lotNumber: item.lotNumber.trim(),
             currentQuantity: item.quantity,
             costPrice: 0, // Costo contable 0 por donación
-            expirationDate: item.expirationDate ? new Date(item.expirationDate) : null,
+            expirationDate: parsedExp,
             status: BatchStatus.DISPONIBLE,
             origin: 'DONACION_INVESTIGACION',
             ownershipType: StockOwnership.RESEARCH_PROJECT,
@@ -571,9 +785,10 @@ export class ResearchService {
         });
 
         // 2. Crear frasco/unidad en nevera (LabReagentUnit) con ownershipType = RESEARCH_PROJECT
+        const itemRand = crypto.randomBytes(3).toString('hex').toUpperCase();
         const unitCode =
           item.unitCode?.trim() ||
-          `UNIT-DON-${data.projectId}-${item.lotNumber}-${Date.now().toString().slice(-4)}`;
+          `UNIT-DON-${data.projectId}-${item.lotNumber.trim()}-${itemRand}`;
 
         const unit = await tx.labReagentUnit.create({
           data: {
@@ -666,23 +881,48 @@ export class ResearchService {
   // ==========================================
 
   static async transferStock(data: TransferStockDTO) {
-    if (data.transferredUses <= 0) {
-      throw new Error('La cantidad de usos a traspasar debe ser mayor a cero');
+    if (!Number.isInteger(data.transferredUses) || data.transferredUses <= 0) {
+      throw createHttpError(400, 'La cantidad de usos a traspasar debe ser un entero mayor a cero');
     }
 
     return prisma.$transaction(async (tx) => {
       const sourceUnitId = BigInt(data.sourceUnitId);
+
+      // Bloqueo pesimista a nivel de fila para evitar race conditions sobre remainingUses
+      await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${sourceUnitId} FOR UPDATE`;
+
       const sourceUnit = await tx.labReagentUnit.findUnique({
         where: { id: sourceUnitId },
         include: { product: true, batch: true },
       });
 
       if (!sourceUnit) {
-        throw new Error('Unidad de reactivo de origen no encontrada');
+        throw createHttpError(404, 'Unidad de reactivo de origen no encontrada');
+      }
+
+      const blockedStatuses: LabUnitStatus[] = [
+        LabUnitStatus.AGOTADO,
+        LabUnitStatus.DISCARDED,
+        LabUnitStatus.DESCARTADO,
+        LabUnitStatus.INTERNAL_QUARANTINE,
+      ];
+      if (blockedStatuses.includes(sourceUnit.status)) {
+        throw createHttpError(
+          400,
+          `La unidad ${sourceUnit.unitCode} no se encuentra disponible para traspaso (estado: ${sourceUnit.status})`
+        );
+      }
+
+      if (isExpiredDate(sourceUnit.expirationDate)) {
+        throw createHttpError(
+          400,
+          `La unidad ${sourceUnit.unitCode} se encuentra vencida y no puede ser traspasada`
+        );
       }
 
       if (sourceUnit.remainingUses < data.transferredUses) {
-        throw new Error(
+        throw createHttpError(
+          400,
           `Saldo insuficiente en la unidad. Disponible: ${sourceUnit.remainingUses}, solicitado: ${data.transferredUses}`
         );
       }
@@ -690,13 +930,15 @@ export class ResearchService {
       const project = await tx.researchProject.findUnique({
         where: { id: data.projectId },
       });
-      if (!project) throw new Error('Proyecto de investigación no encontrado');
+      if (!project) throw createHttpError(404, 'Proyecto de investigación no encontrado');
+      assertProjectIsMutable(project);
 
       let targetUnitId: bigint | null = null;
+      const transferSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
 
       if (data.direction === ResearchTransferDirection.CLINICAL_TO_RESEARCH) {
         if (sourceUnit.ownershipType !== StockOwnership.CLINICAL_ROUTINE) {
-          throw new Error('La unidad de origen debe ser de rutina clínica');
+          throw createHttpError(400, 'La unidad de origen debe ser de rutina clínica');
         }
 
         if (sourceUnit.remainingUses === data.transferredUses) {
@@ -725,7 +967,7 @@ export class ResearchService {
               productId: sourceUnit.productId,
               batchId: sourceUnit.batchId,
               fridgeId: sourceUnit.fridgeId,
-              unitCode: `${sourceUnit.unitCode}-PRJ${data.projectId}`,
+              unitCode: `${sourceUnit.unitCode}-PRJ${data.projectId}-${transferSuffix}`,
               initialVolume: data.transferredUses,
               currentVolume: data.transferredUses,
               status: LabUnitStatus.EN_USO,
@@ -748,7 +990,8 @@ export class ResearchService {
           sourceUnit.ownershipType !== StockOwnership.RESEARCH_PROJECT ||
           sourceUnit.researchProjectId !== data.projectId
         ) {
-          throw new Error(
+          throw createHttpError(
+            400,
             'La unidad de origen no pertenece al proyecto de investigación indicado'
           );
         }
@@ -776,7 +1019,7 @@ export class ResearchService {
               productId: sourceUnit.productId,
               batchId: sourceUnit.batchId,
               fridgeId: sourceUnit.fridgeId,
-              unitCode: `${sourceUnit.unitCode}-CLINIC`,
+              unitCode: `${sourceUnit.unitCode}-CLINIC-${transferSuffix}`,
               initialVolume: data.transferredUses,
               currentVolume: data.transferredUses,
               status: LabUnitStatus.EN_USO,
@@ -834,25 +1077,18 @@ export class ResearchService {
   // 6. ENSAYOS EXPERIMENTALES (RESEARCH TRIALS)
   // ==========================================
 
-  static async createTrial(data: CreateTrialDTO) {
+  static async createTrial(data: CreateTrialDTO, actor?: ResearchActor) {
     const project = await prisma.researchProject.findUnique({
       where: { id: data.projectId },
-      include: {
-        members: {
-          where: { userId: data.executedById, isActive: true },
-        },
-      },
     });
 
-    if (!project) throw new Error('Proyecto de investigación no encontrado');
-
-    const member = project.members[0];
-    if (member && !member.canRecordTrials) {
-      throw new Error('El usuario no posee permisos para registrar ensayos en este proyecto');
-    }
+    if (!project) throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    assertProjectIsMutable(project);
+    await assertProjectAccess(prisma, data.projectId, actor, { requireCanRecordTrials: true });
 
     const count = await prisma.researchTrial.count();
-    const code = `TRL-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+    const randSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const code = `TRL-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}-${randSuffix}`;
 
     return prisma.researchTrial.create({
       data: {
@@ -923,28 +1159,53 @@ export class ResearchService {
       },
     });
 
-    if (!trial) throw new Error('Ensayo experimental no encontrado');
+    if (!trial) throw createHttpError(404, 'Ensayo experimental no encontrado');
     return trial;
   }
 
   static async recordTrialExecution(
     trialId: number,
-    data: RecordTrialExecutionDTO
+    data: RecordTrialExecutionDTO,
+    actor?: ResearchActor
   ) {
     if (!data.consumptions || data.consumptions.length === 0) {
-      throw new Error('Debe registrar al menos un consumo de reactivo para el ensayo');
+      throw createHttpError(400, 'Debe registrar al menos un consumo de reactivo para el ensayo');
     }
 
     return prisma.$transaction(async (tx) => {
+      // 1. Bloqueo pesimista sobre el ensayo para evitar doble ejecución concurrente
+      await tx.$queryRaw`SELECT id FROM research_trials WHERE id = ${trialId} FOR UPDATE`;
+
       const trial = await tx.researchTrial.findUnique({
         where: { id: trialId },
         include: { project: true },
       });
 
-      if (!trial) throw new Error('Ensayo experimental no encontrado');
+      if (!trial) throw createHttpError(404, 'Ensayo experimental no encontrado');
+
+      assertProjectIsMutable(trial.project);
+      await assertProjectAccess(tx, trial.projectId, actor, { requireCanRecordTrials: true });
 
       if (trial.status !== ResearchTrialStatus.OPEN) {
-        throw new Error('Solo se pueden registrar ejecuciones en ensayos con estado OPEN');
+        throw createHttpError(
+          409,
+          'Solo se pueden registrar ejecuciones en ensayos con estado OPEN'
+        );
+      }
+
+      // 2. Bloqueo pesimista ordenado (evita deadlocks) de todas las unidades de reactivo involucradas
+      const allUnitIds: bigint[] = [];
+      for (const item of data.consumptions) {
+        allUnitIds.push(BigInt(item.labReagentUnitId));
+        if (item.externalCalibratorUnitId) {
+          allUnitIds.push(BigInt(item.externalCalibratorUnitId));
+        }
+      }
+      const uniqueSortedUnitIds = Array.from(new Set(allUnitIds)).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0
+      );
+      for (const uid of uniqueSortedUnitIds) {
+        await tx.$queryRaw`SELECT id FROM lab_reagent_units WHERE id = ${uid} FOR UPDATE`;
       }
 
       let totalTrialCost = new Prisma.Decimal(0);
@@ -959,7 +1220,7 @@ export class ResearchService {
         });
 
         if (!primaryUnit) {
-          throw new Error(`Unidad ${item.labReagentUnitId} no encontrada`);
+          throw createHttpError(404, `Unidad ${item.labReagentUnitId} no encontrada`);
         }
 
         // Regla de Blindaje Estricto de Stock
@@ -967,7 +1228,8 @@ export class ResearchService {
           primaryUnit.ownershipType !== StockOwnership.RESEARCH_PROJECT ||
           primaryUnit.researchProjectId !== trial.projectId
         ) {
-          throw new Error(
+          throw createHttpError(
+            400,
             `La unidad ${primaryUnit.unitCode} no pertenece al proyecto de investigación ${trial.project.code}. Blindaje de stock violado.`
           );
         }
@@ -979,22 +1241,47 @@ export class ResearchService {
           LabUnitStatus.INTERNAL_QUARANTINE,
         ];
         if (blockedStatuses.includes(primaryUnit.status)) {
-          throw new Error(
+          throw createHttpError(
+            400,
             `La unidad ${primaryUnit.unitCode} no se encuentra disponible (estado: ${primaryUnit.status})`
           );
         }
 
-        const sampleUses = Math.max(0, item.sampleUses || 0);
-        const repeatUses = Math.max(0, item.repeatUses || 0);
-        const calibratorUses = Math.max(0, item.calibratorUses || 0);
-        const controlUses = Math.max(0, item.controlUses || 0);
-        const wasteUses = Math.max(0, item.wasteUses || 0);
+        if (isExpiredDate(primaryUnit.expirationDate)) {
+          throw createHttpError(
+            400,
+            `La unidad ${primaryUnit.unitCode} se encuentra vencida y no puede ser utilizada en el ensayo`
+          );
+        }
+
+        const sampleUses = item.sampleUses || 0;
+        const repeatUses = item.repeatUses || 0;
+        const calibratorUses = item.calibratorUses || 0;
+        const controlUses = item.controlUses || 0;
+        const wasteUses = item.wasteUses || 0;
+
+        if (
+          sampleUses < 0 ||
+          repeatUses < 0 ||
+          calibratorUses < 0 ||
+          controlUses < 0 ||
+          wasteUses < 0
+        ) {
+          throw createHttpError(400, 'No se permiten cantidades de usos negativas en el ensayo');
+        }
 
         const totalDeductedUses =
           sampleUses + repeatUses + calibratorUses + controlUses + wasteUses;
 
         if (totalDeductedUses <= 0) {
-          throw new Error('Cada reactivo consumido debe descontar al menos 1 uso');
+          throw createHttpError(400, 'Cada reactivo consumido debe descontar al menos 1 uso');
+        }
+
+        if (primaryUnit.remainingUses < totalDeductedUses) {
+          throw createHttpError(
+            400,
+            `Saldo insuficiente en la unidad ${primaryUnit.unitCode}. Disponible: ${primaryUnit.remainingUses}, solicitado: ${totalDeductedUses}`
+          );
         }
 
         let calibratorUnit = null;
@@ -1009,21 +1296,40 @@ export class ResearchService {
           });
 
           if (!calibratorUnit) {
-            throw new Error(`Calibrador externo ${item.externalCalibratorUnitId} no encontrado`);
+            throw createHttpError(
+              404,
+              `Calibrador externo ${item.externalCalibratorUnitId} no encontrado`
+            );
           }
 
           if (
             calibratorUnit.ownershipType !== StockOwnership.RESEARCH_PROJECT ||
             calibratorUnit.researchProjectId !== trial.projectId
           ) {
-            throw new Error(
+            throw createHttpError(
+              400,
               `El calibrador ${calibratorUnit.unitCode} no pertenece al proyecto ${trial.project.code}`
             );
           }
 
           if (blockedStatuses.includes(calibratorUnit.status)) {
-            throw new Error(
+            throw createHttpError(
+              400,
               `El calibrador ${calibratorUnit.unitCode} está bloqueado (estado: ${calibratorUnit.status})`
+            );
+          }
+
+          if (isExpiredDate(calibratorUnit.expirationDate)) {
+            throw createHttpError(
+              400,
+              `El calibrador ${calibratorUnit.unitCode} se encuentra vencido`
+            );
+          }
+
+          if (calibratorUses > 0 && calibratorUnit.remainingUses < calibratorUses) {
+            throw createHttpError(
+              400,
+              `Saldo insuficiente en el calibrador ${calibratorUnit.unitCode}. Disponible: ${calibratorUnit.remainingUses}, solicitado: ${calibratorUses}`
             );
           }
 
@@ -1416,7 +1722,32 @@ export class ResearchService {
   // 7. RESULTADOS OBTENIDOS E HITOS (FINDINGS)
   // ==========================================
 
-  static async createFinding(data: CreateFindingDTO) {
+  static async createFinding(data: CreateFindingDTO, actor?: ResearchActor) {
+    const project = await prisma.researchProject.findUnique({
+      where: { id: data.projectId },
+    });
+    if (!project) {
+      throw createHttpError(404, 'Proyecto de investigación no encontrado');
+    }
+    assertProjectIsMutable(project);
+    await assertProjectAccess(prisma, data.projectId, actor);
+
+    if (data.trialId !== undefined && data.trialId !== null) {
+      const trial = await prisma.researchTrial.findUnique({
+        where: { id: data.trialId },
+        select: { id: true, projectId: true },
+      });
+      if (!trial) {
+        throw createHttpError(404, 'Ensayo experimental no encontrado');
+      }
+      if (trial.projectId !== data.projectId) {
+        throw createHttpError(
+          400,
+          'El ensayo indicado no pertenece al proyecto de investigación seleccionado'
+        );
+      }
+    }
+
     return prisma.researchFinding.create({
       data: {
         projectId: data.projectId,
@@ -1478,11 +1809,29 @@ export class ResearchService {
         recordedBy: { select: { id: true, fullName: true, username: true } },
       },
     });
-    if (!finding) throw new Error('Resultado de investigación no encontrado');
+    if (!finding) throw createHttpError(404, 'Resultado de investigación no encontrado');
     return finding;
   }
 
-  static async updateFinding(id: number, data: UpdateFindingDTO) {
+  static async updateFinding(id: number, data: UpdateFindingDTO, actor?: ResearchActor) {
+    const existing = await prisma.researchFinding.findUnique({
+      where: { id },
+      include: { project: true },
+    });
+    if (!existing) {
+      throw createHttpError(404, 'Resultado de investigación no encontrado');
+    }
+
+    assertProjectIsMutable(existing.project);
+    await assertProjectAccess(prisma, existing.projectId, actor);
+
+    if (existing.isPublished) {
+      throw createHttpError(
+        409,
+        'No se puede modificar un hallazgo de investigación que ya fue publicado'
+      );
+    }
+
     return prisma.researchFinding.update({
       where: { id },
       data: {

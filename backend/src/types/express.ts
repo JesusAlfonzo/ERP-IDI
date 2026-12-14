@@ -6,6 +6,7 @@ export interface AuthUserPayload {
   roles: string[];
   jti?: string;
   iat?: number;
+  iatMs?: number;
   exp?: number;
 }
 

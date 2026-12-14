@@ -10,18 +10,19 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
   let solicitanteToken: string;
   let testOrder: any;
   let testBankAccount: any;
+  let adminUserId: number;
+  let usdCurrencyId: number;
 
   beforeAll(async () => {
     adminToken = getAdminAuthToken();
     comprasToken = getAuthTokenForRoles(['COMPRAS']);
     solicitanteToken = getAuthTokenForRoles(['SOLICITANTE']);
 
-    // Asegurar usuario admin en la base de datos
-    await prisma.user.upsert({
-      where: { id: 1 },
+    // Asegurar usuario admin en la base de datos (sin forzar id: 1)
+    const adminUser = await prisma.user.upsert({
+      where: { username: 'admin' },
       update: {},
       create: {
-        id: 1,
         username: 'admin',
         email: 'admin@idi.ucv.ve',
         fullName: 'Administrador General',
@@ -29,13 +30,15 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
         department: 'Sistemas',
       },
     });
+    adminUserId = adminUser.id;
 
     // Asegurar moneda USD y VES
-    await prisma.currency.upsert({
+    const usd = await prisma.currency.upsert({
       where: { code: 'USD' },
       update: {},
       create: { code: 'USD', name: 'Dólar', symbol: '$', isDefault: true },
     });
+    usdCurrencyId = usd.id;
     const ves = await prisma.currency.upsert({
       where: { code: 'VES' },
       update: {},
@@ -48,7 +51,7 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
         currencyId: ves.id,
         rate: 80.0,
         effectiveDate: new Date(),
-        createdById: 1,
+        createdById: adminUser.id,
       },
     });
 
@@ -57,15 +60,16 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
       data: {
         orderNumber: `ORD-TEST-F4-${Date.now()}`,
         currency: 'USD',
-        currencyId: 1,
+        currencyId: usd.id,
         exchangeRate: 80.0,
         subtotal: 100.0,
         taxTotal: 16.0,
         total: 116.0,
         totalAmountUsd: 116.0,
         totalAmountBs: 9280.0,
+        status: 'ENVIADA',
         paymentStatus: 'PENDIENTE',
-        createdById: 1,
+        createdById: adminUser.id,
       },
     });
   });
@@ -104,7 +108,7 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
           bankName: 'Banco Provincial Institucional',
-          accountNumber: '0108-0001-00-1122334455',
+          accountNumber: `0108-0001-00-${String(Date.now()).slice(-10)}`,
           type: 'CORRIENTE',
           currency: 'VED',
           holderName: 'INSTITUTO DE INMUNOLOGÍA CLÍNICA IDI C.A.',
@@ -215,14 +219,14 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
         data: {
           orderNumber: `ORD-SIG-${Date.now()}`,
           currency: 'USD',
-          currencyId: 1,
+          currencyId: usdCurrencyId,
           exchangeRate: 80.0,
           subtotal: 50.0,
           taxTotal: 0.0,
           total: 50.0,
           totalAmountUsd: 50.0,
           totalAmountBs: 4000.0,
-          createdById: 1,
+          createdById: adminUserId,
           status: 'ENVIADA',
           paymentStatus: 'PENDIENTE',
         },
@@ -343,7 +347,10 @@ describe('Integración FASE 4: Maestro de Cuentas Bancarias y Motor de Pagos Mul
 
     it('Debe asentar un movimiento en el Kardex General (StockMovement) con productId nulo al registrar egreso directo', async () => {
       const kardexMovement = await prisma.stockMovement.findFirst({
-        where: { type: 'EGRESO_DIRECTO' },
+        where: {
+          type: 'EGRESO_DIRECTO',
+          notes: { contains: 'Egreso Directo' },
+        },
         orderBy: { id: 'desc' },
       });
 

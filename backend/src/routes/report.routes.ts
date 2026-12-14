@@ -8,6 +8,20 @@ import {
 } from '../controllers/report.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import {
+  validateParams,
+  validateQuery,
+} from '../middlewares/validate.middleware.js';
+import {
+  dashboardQuerySchema,
+  financialByExamQuerySchema,
+  financialByAreaQuerySchema,
+  traceabilityQuerySchema,
+  traceabilityOptionalQuerySchema,
+  traceabilityItemParamSchema,
+  traceabilityBatchParamSchema,
+  traceabilityProductParamSchema,
+} from '../schemas/report.schema.js';
 
 const router: Router = Router();
 
@@ -16,6 +30,7 @@ router.use(authenticateJWT);
 router.get(
   '/dashboard',
   requireRoles(['ADMINISTRADOR', 'ALMACENISTA', 'COMPRAS', 'ADMINISTRACION']),
+  validateQuery(dashboardQuerySchema),
   getDashboardSummary
 );
 
@@ -36,6 +51,7 @@ router.get(
     'LABORATORIO',
     'BIOANALISTA',
   ]),
+  validateQuery(financialByExamQuerySchema),
   getCostRealByExamReport
 );
 
@@ -48,6 +64,7 @@ router.get(
     'ADMINISTRACION',
     'LABORATORIO',
   ]),
+  validateQuery(financialByAreaQuerySchema),
   getFinancialConsolidatedByAreaReport
 );
 
@@ -63,6 +80,8 @@ router.get(
     'BIOANALISTA',
     'ALMACENISTA',
   ]),
+  validateParams(traceabilityItemParamSchema),
+  validateQuery(traceabilityOptionalQuerySchema),
   getItemTraceabilityReport
 );
 
@@ -77,6 +96,8 @@ router.get(
     'BIOANALISTA',
     'ALMACENISTA',
   ]),
+  validateParams(traceabilityBatchParamSchema),
+  validateQuery(traceabilityOptionalQuerySchema),
   getItemTraceabilityReport
 );
 
@@ -91,6 +112,8 @@ router.get(
     'BIOANALISTA',
     'ALMACENISTA',
   ]),
+  validateParams(traceabilityProductParamSchema),
+  validateQuery(traceabilityOptionalQuerySchema),
   getItemTraceabilityReport
 );
 
@@ -105,6 +128,7 @@ router.get(
     'BIOANALISTA',
     'ALMACENISTA',
   ]),
+  validateQuery(traceabilityQuerySchema),
   getItemTraceabilityReport
 );
 

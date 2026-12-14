@@ -57,13 +57,11 @@ export const createUser = async (
     const { username, email, password, fullName, department, roleIds, roles } =
       req.body;
 
-    if (!username || !email || !password || !fullName || !department) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'Todos los campos obligatorios deben ser proporcionados',
-      });
-      return;
-    }
+    const resolvedRoleIds = Array.isArray(roleIds)
+      ? roleIds
+      : await UserService.getRoleIdsByNames(
+          Array.isArray(roles) ? roles : []
+        );
 
     const newUser = await UserService.createUser({
       username,
@@ -71,11 +69,7 @@ export const createUser = async (
       password,
       fullName,
       department,
-      roleIds: Array.isArray(roleIds)
-        ? roleIds.map(Number)
-        : await UserService.getRoleIdsByNames(
-            Array.isArray(roles) ? roles : []
-          ),
+      roleIds: resolvedRoleIds,
     });
 
     res.status(201).json({
@@ -127,15 +121,8 @@ export const resetPassword = async (
   try {
     const rawId = req.params.id;
     const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    const newPassword = String(req.body?.newPassword ?? '');
-    if (!id || newPassword.length < 8) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message:
-          'newPassword es obligatorio y debe tener al menos 8 caracteres',
-      });
-      return;
-    }
+    const { newPassword } = req.body as { newPassword: string };
+
     await UserService.resetPassword(Number(id), newPassword);
     res.status(200).json({
       status: 'SUCCESS',
@@ -155,32 +142,18 @@ export const syncUserRoles = async (
   try {
     const rawId = req.params.id;
     const id = Array.isArray(rawId) ? rawId[0] : rawId;
-    if (!id) {
-      res
-        .status(400)
-        .json({ status: 'BAD_REQUEST', message: 'ID no proporcionado' });
-      return;
-    }
-
-    const { roleIds } = req.body;
-    if (!Array.isArray(roleIds)) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'Debe suministrar un arreglo de IDs de roles',
-      });
-      return;
-    }
+    const { roleIds } = req.body as { roleIds: number[] };
 
     const updatedUser = await UserService.syncUserRoles(
       Number(id),
-      roleIds.map(Number),
+      roleIds,
       req.user?.id
     );
 
     res.status(200).json({
       status: 'SUCCESS',
       message: 'Roles sincronizados exitosamente',
-      data: serializeBigInt(updatedUser),
+      data: serializeBigInt(withRoles(updatedUser)),
     });
   } catch (error) {
     next(error);

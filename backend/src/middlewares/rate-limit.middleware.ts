@@ -8,6 +8,7 @@ export interface RateLimitOptions {
   windowSeconds: number;
   message?: string;
   skip?: (req: Request) => boolean;
+  extraKey?: (req: Request) => string | null;
 }
 
 interface MemoryBucket {
@@ -18,10 +19,7 @@ interface MemoryBucket {
 const memoryBuckets = new Map<string, MemoryBucket>();
 
 function getClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0]!.trim();
-  }
+  // Usar req.ip de Express (solo confía en X-Forwarded-For si app.set('trust proxy', ...) está activo)
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
@@ -47,6 +45,31 @@ export function clearMemoryRateLimits(): void {
   memoryBuckets.clear();
 }
 
+async function incrementBucket(
+  key: string,
+  windowSeconds: number
+): Promise<{ count: number; ttlSeconds: number }> {
+  if (isRedisReady()) {
+    const client = getRedisClient();
+    if (client) {
+      try {
+        const count = await client.incr(key);
+        let ttlSeconds = windowSeconds;
+        if (count === 1) {
+          await client.expire(key, windowSeconds);
+        } else {
+          const remaining = await client.ttl(key);
+          ttlSeconds = remaining > 0 ? remaining : windowSeconds;
+        }
+        return { count, ttlSeconds };
+      } catch {
+        return incrementMemoryBucket(key, windowSeconds);
+      }
+    }
+  }
+  return incrementMemoryBucket(key, windowSeconds);
+}
+
 export function createRateLimiter(options: RateLimitOptions) {
   const {
     keyPrefix,
@@ -54,6 +77,7 @@ export function createRateLimiter(options: RateLimitOptions) {
     windowSeconds,
     message = 'Demasiados intentos. Por favor intente nuevamente más tarde.',
     skip,
+    extraKey,
   } = options;
 
   return async (
@@ -68,33 +92,20 @@ export function createRateLimiter(options: RateLimitOptions) {
 
     const ip = getClientIp(req);
     const prefix = process.env.REDIS_KEY_PREFIX || ENV.REDIS_KEY_PREFIX;
-    const key = `${prefix}ratelimit:${keyPrefix}:${ip}`;
+    const ipKey = `${prefix}ratelimit:${keyPrefix}:${ip}`;
 
-    let count = 0;
-    let ttlSeconds = windowSeconds;
+    const ipBucket = await incrementBucket(ipKey, windowSeconds);
+    let count = ipBucket.count;
+    let ttlSeconds = ipBucket.ttlSeconds;
 
-    if (isRedisReady()) {
-      const client = getRedisClient();
-      if (client) {
-        try {
-          count = await client.incr(key);
-          if (count === 1) {
-            await client.expire(key, windowSeconds);
-            ttlSeconds = windowSeconds;
-          } else {
-            const remaining = await client.ttl(key);
-            ttlSeconds = remaining > 0 ? remaining : windowSeconds;
-          }
-        } catch {
-          const fallback = incrementMemoryBucket(key, windowSeconds);
-          count = fallback.count;
-          ttlSeconds = fallback.ttlSeconds;
-        }
+    const secondaryKeySuffix = extraKey ? extraKey(req) : null;
+    if (secondaryKeySuffix) {
+      const secondaryKey = `${prefix}ratelimit:${keyPrefix}:id:${secondaryKeySuffix}`;
+      const secondaryBucket = await incrementBucket(secondaryKey, windowSeconds);
+      if (secondaryBucket.count > count) {
+        count = secondaryBucket.count;
+        ttlSeconds = secondaryBucket.ttlSeconds;
       }
-    } else {
-      const fallback = incrementMemoryBucket(key, windowSeconds);
-      count = fallback.count;
-      ttlSeconds = fallback.ttlSeconds;
     }
 
     res.setHeader('X-RateLimit-Limit', String(maxRequests));
@@ -123,6 +134,12 @@ export const loginRateLimiter = createRateLimiter({
   windowSeconds: ENV.RATE_LIMIT_LOGIN_WINDOW_SEC,
   message:
     'Demasiados intentos de inicio de sesión. Espere unos minutos antes de reintentar.',
+  extraKey: (req) => {
+    const raw = (req.body as { identifier?: unknown } | undefined)?.identifier;
+    if (typeof raw !== 'string') return null;
+    const normalized = raw.trim().toLowerCase();
+    return normalized.length > 0 ? normalized : null;
+  },
   skip: () =>
     (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) &&
     process.env.ENABLE_RATE_LIMIT_IN_TEST !== 'true',

@@ -1,4 +1,5 @@
 import { prisma } from '../config/prisma.js';
+import type { Prisma } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { TokenRevocationService } from './token-revocation.service.js';
 import { RealtimeService } from './realtime.service.js';
@@ -22,6 +23,20 @@ export interface UpdateUserDTO {
   roleIds?: number[];
 }
 
+function createUserError(
+  message: string,
+  statusCode: number,
+  status: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status: string;
+  };
+  err.statusCode = statusCode;
+  err.status = status;
+  return err;
+}
+
 const userSafeSelect = {
   id: true,
   username: true,
@@ -37,6 +52,67 @@ const userSafeSelect = {
     },
   },
 };
+
+async function resolveAndValidateRoleIds(
+  tx: Prisma.TransactionClient,
+  input: { roleIds?: number[]; roles?: string[] }
+): Promise<number[] | undefined> {
+  if (input.roleIds !== undefined) {
+    const uniqueIds = Array.from(new Set(input.roleIds));
+    if (uniqueIds.length === 0) {
+      throw createUserError(
+        'El usuario debe conservar al menos un rol',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+    const existingRoles = await tx.role.findMany({
+      where: { id: { in: uniqueIds } },
+      select: { id: true },
+    });
+    if (existingRoles.length !== uniqueIds.length) {
+      throw createUserError(
+        'Uno o más roles solicitados no existen',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+    return uniqueIds;
+  }
+
+  if (input.roles !== undefined) {
+    const uniqueNames = Array.from(new Set(input.roles.map((r) => r.trim())));
+    if (uniqueNames.length === 0) {
+      throw createUserError(
+        'El usuario debe conservar al menos un rol',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+    const existingRoles = await tx.role.findMany({
+      where: { name: { in: uniqueNames } },
+      select: { id: true, name: true },
+    });
+    if (existingRoles.length !== uniqueNames.length) {
+      throw createUserError(
+        'Uno o más roles solicitados no existen',
+        400,
+        'BAD_REQUEST'
+      );
+    }
+    return existingRoles.map((role) => role.id);
+  }
+
+  return undefined;
+}
+
+async function getAdminRoleId(tx: Prisma.TransactionClient): Promise<number | null> {
+  const adminRole = await tx.role.findUnique({
+    where: { name: 'ADMINISTRADOR' },
+    select: { id: true },
+  });
+  return adminRole?.id ?? null;
+}
 
 export class UserService {
   /**
@@ -59,7 +135,11 @@ export class UserService {
     });
 
     if (!user) {
-      throw new Error(`Usuario con ID ${userId} no encontrado`);
+      throw createUserError(
+        `Usuario con ID ${userId} no encontrado`,
+        404,
+        'NOT_FOUND'
+      );
     }
 
     return user;
@@ -69,35 +149,50 @@ export class UserService {
    * Crea un nuevo usuario y asigna sus roles iniciales
    */
   static async createUser(data: CreateUserDTO) {
+    const normalizedUsername = data.username.trim().toLowerCase();
+    const normalizedEmail = data.email.trim().toLowerCase();
+    const normalizedFullName = data.fullName.trim();
+    const normalizedDepartment = data.department.trim();
+
     const existing = await prisma.user.findFirst({
       where: {
-        OR: [{ email: data.email }, { username: data.username }],
+        OR: [
+          { email: { equals: normalizedEmail, mode: 'insensitive' } },
+          { username: { equals: normalizedUsername, mode: 'insensitive' } },
+        ],
       },
+      select: { id: true },
     });
 
     if (existing) {
-      throw new Error(
-        'Ya existe un usuario registrado con ese correo o nombre de usuario'
+      throw createUserError(
+        'Ya existe un usuario registrado con ese correo o nombre de usuario',
+        409,
+        'CONFLICT'
       );
     }
 
     const passwordHash = await bcrypt.hash(data.password, 10);
 
     return prisma.$transaction(async (tx) => {
+      const validatedRoleIds = await resolveAndValidateRoleIds(tx, {
+        roleIds: data.roleIds,
+      });
+
       const newUser = await tx.user.create({
         data: {
-          username: data.username,
-          email: data.email,
-          fullName: data.fullName,
-          department: data.department,
+          username: normalizedUsername,
+          email: normalizedEmail,
+          fullName: normalizedFullName,
+          department: normalizedDepartment,
           passwordHash,
           isActive: true,
         },
       });
 
-      if (data.roleIds && data.roleIds.length > 0) {
+      if (validatedRoleIds && validatedRoleIds.length > 0) {
         await tx.userRole.createMany({
-          data: data.roleIds.map((roleId) => ({
+          data: validatedRoleIds.map((roleId) => ({
             userId: newUser.id,
             roleId,
           })),
@@ -124,7 +219,34 @@ export class UserService {
     });
 
     if (!user) {
-      throw new Error(`Usuario con ID ${userId} no encontrado`);
+      throw createUserError(
+        `Usuario con ID ${userId} no encontrado`,
+        404,
+        'NOT_FOUND'
+      );
+    }
+
+    const normalizedEmail =
+      data.email !== undefined ? data.email.trim().toLowerCase() : undefined;
+
+    if (
+      normalizedEmail !== undefined &&
+      normalizedEmail !== user.email.toLowerCase()
+    ) {
+      const emailOwner = await prisma.user.findFirst({
+        where: {
+          id: { not: userId },
+          email: { equals: normalizedEmail, mode: 'insensitive' },
+        },
+        select: { id: true },
+      });
+      if (emailOwner) {
+        throw createUserError(
+          'Ya existe otro usuario registrado con ese correo electrónico',
+          409,
+          'CONFLICT'
+        );
+      }
     }
 
     let passwordHash = user.passwordHash;
@@ -133,48 +255,70 @@ export class UserService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      const requestedRoleIds =
-        data.roleIds ??
-        (data.roles
-          ? (
-              await tx.role.findMany({
-                where: { name: { in: data.roles } },
-                select: { id: true },
-              })
-            ).map((role) => role.id)
-          : undefined);
+      const requestedRoleIds = await resolveAndValidateRoleIds(tx, {
+        roleIds: data.roleIds,
+        roles: data.roles,
+      });
+      const adminRoleId = await getAdminRoleId(tx);
+
       if (actorId === userId && data.isActive === false) {
-        throw new Error('No puede desactivar su propia cuenta');
+        throw createUserError(
+          'No puede desactivar su propia cuenta',
+          409,
+          'CONFLICT'
+        );
       }
       if (
         actorId === userId &&
+        adminRoleId !== null &&
         requestedRoleIds &&
-        !requestedRoleIds.includes(1)
+        !requestedRoleIds.includes(adminRoleId)
       ) {
-        throw new Error(
-          'No puede revocar el rol ADMINISTRADOR de su propia cuenta'
+        throw createUserError(
+          'No puede revocar el rol ADMINISTRADOR de su propia cuenta',
+          409,
+          'CONFLICT'
         );
       }
-      if (requestedRoleIds && requestedRoleIds.length === 0) {
-        throw new Error('El usuario debe conservar al menos un rol');
-      }
-      if (requestedRoleIds && !requestedRoleIds.includes(1)) {
-        const activeAdmins = await tx.user.count({
-          where: { isActive: true, userRoles: { some: { roleId: 1 } } },
-        });
+
+      const willLoseAdminOrDeactivate =
+        adminRoleId !== null &&
+        (data.isActive === false ||
+          (requestedRoleIds !== undefined &&
+            !requestedRoleIds.includes(adminRoleId)));
+
+      if (willLoseAdminOrDeactivate && adminRoleId !== null) {
         const targetIsAdmin = await tx.userRole.findFirst({
-          where: { userId, roleId: 1 },
+          where: { userId, roleId: adminRoleId },
+          select: { userId: true },
         });
-        if (targetIsAdmin && activeAdmins <= 1) {
-          throw new Error('No se puede revocar el último administrador activo');
+        if (targetIsAdmin && user.isActive) {
+          const activeAdmins = await tx.user.count({
+            where: {
+              isActive: true,
+              userRoles: { some: { roleId: adminRoleId } },
+            },
+          });
+          if (activeAdmins <= 1) {
+            throw createUserError(
+              'No se puede desactivar ni revocar el último administrador activo',
+              409,
+              'CONFLICT'
+            );
+          }
         }
       }
+
       const updated = await tx.user.update({
         where: { id: userId },
         data: {
-          email: data.email ?? user.email,
-          fullName: data.fullName ?? user.fullName,
-          department: data.department ?? user.department,
+          email: normalizedEmail ?? user.email,
+          fullName:
+            data.fullName !== undefined ? data.fullName.trim() : user.fullName,
+          department:
+            data.department !== undefined
+              ? data.department.trim()
+              : user.department,
           isActive: data.isActive !== undefined ? data.isActive : user.isActive,
           passwordHash,
         },
@@ -215,7 +359,13 @@ export class UserService {
       where: { id: userId },
       select: { id: true },
     });
-    if (!user) throw new Error(`Usuario con ID ${userId} no encontrado`);
+    if (!user) {
+      throw createUserError(
+        `Usuario con ID ${userId} no encontrado`,
+        404,
+        'NOT_FOUND'
+      );
+    }
     const passwordHash = await bcrypt.hash(newPassword, 12);
     await prisma.user.update({ where: { id: userId }, data: { passwordHash } });
     await TokenRevocationService.revokeAllUserTokens(userId);
@@ -238,41 +388,62 @@ export class UserService {
     });
 
     if (!user) {
-      throw new Error(`Usuario con ID ${userId} no encontrado`);
+      throw createUserError(
+        `Usuario con ID ${userId} no encontrado`,
+        404,
+        'NOT_FOUND'
+      );
     }
 
     const updated = await prisma.$transaction(async (tx) => {
-      if (roleIds.length === 0) {
-        throw new Error('El usuario debe conservar al menos un rol');
-      }
-      if (actorId === userId && !roleIds.includes(1)) {
-        throw new Error(
-          'No puede revocar el rol ADMINISTRADOR de su propia cuenta'
+      const validatedRoleIds = (await resolveAndValidateRoleIds(tx, {
+        roleIds,
+      }))!;
+      const adminRoleId = await getAdminRoleId(tx);
+
+      if (
+        actorId === userId &&
+        adminRoleId !== null &&
+        !validatedRoleIds.includes(adminRoleId)
+      ) {
+        throw createUserError(
+          'No puede revocar el rol ADMINISTRADOR de su propia cuenta',
+          409,
+          'CONFLICT'
         );
       }
-      if (!roleIds.includes(1)) {
+      if (adminRoleId !== null && !validatedRoleIds.includes(adminRoleId)) {
         const targetIsAdmin = await tx.userRole.findFirst({
-          where: { userId, roleId: 1 },
+          where: { userId, roleId: adminRoleId },
+          select: { userId: true },
         });
-        const activeAdmins = await tx.user.count({
-          where: { isActive: true, userRoles: { some: { roleId: 1 } } },
-        });
-        if (targetIsAdmin && activeAdmins <= 1) {
-          throw new Error('No se puede revocar el último administrador activo');
+        if (targetIsAdmin && user.isActive) {
+          const activeAdmins = await tx.user.count({
+            where: {
+              isActive: true,
+              userRoles: { some: { roleId: adminRoleId } },
+            },
+          });
+          if (activeAdmins <= 1) {
+            throw createUserError(
+              'No se puede revocar el último administrador activo',
+              409,
+              'CONFLICT'
+            );
+          }
         }
       }
+
       await tx.userRole.deleteMany({
         where: { userId },
       });
 
-      if (roleIds.length > 0) {
-        await tx.userRole.createMany({
-          data: roleIds.map((roleId) => ({
-            userId,
-            roleId,
-          })),
-        });
-      }
+      await tx.userRole.createMany({
+        data: validatedRoleIds.map((roleId) => ({
+          userId,
+          roleId,
+        })),
+      });
 
       return tx.user.findUnique({
         where: { id: userId },
@@ -298,13 +469,18 @@ export class UserService {
   }
 
   static async getRoleIdsByNames(names: string[]) {
-    if (names.length === 0) return [];
+    const uniqueNames = Array.from(new Set(names.map((n) => n.trim())));
+    if (uniqueNames.length === 0) return [];
     const roles = await prisma.role.findMany({
-      where: { name: { in: names } },
+      where: { name: { in: uniqueNames } },
       select: { id: true, name: true },
     });
-    if (roles.length !== names.length) {
-      throw new Error('Uno o más roles solicitados no existen');
+    if (roles.length !== uniqueNames.length) {
+      throw createUserError(
+        'Uno o más roles solicitados no existen',
+        400,
+        'BAD_REQUEST'
+      );
     }
     return roles.map((role) => role.id);
   }

@@ -1,6 +1,44 @@
 import type { Request, Response, NextFunction } from 'express';
+import { prisma } from '../config/prisma.js';
 import { ReportService } from '../services/report.service.js';
 import { serializeBigInt } from '../utils/serializer.js';
+
+const GLOBAL_FINANCIAL_REPORT_ROLES = [
+  'ADMINISTRADOR',
+  'ADMINISTRACION',
+  'COORDINADOR',
+  'COORDINADOR_LABORATORIO',
+];
+
+async function resolveAllowedAreaIdsForUser(
+  req: Request,
+  requestedAreaId?: number
+): Promise<{ allowedAreaIds?: number[]; forbidden: boolean }> {
+  const roles = req.user?.roles ?? [];
+  const hasGlobalAccess = roles.some((r) =>
+    GLOBAL_FINANCIAL_REPORT_ROLES.includes(r)
+  );
+  if (hasGlobalAccess) {
+    return { allowedAreaIds: undefined, forbidden: false };
+  }
+
+  const userId = req.user?.id;
+  if (!userId) {
+    return { allowedAreaIds: [], forbidden: true };
+  }
+
+  const assignments = await prisma.userLabArea.findMany({
+    where: { userId },
+    select: { labAreaId: true },
+  });
+  const allowedAreaIds = assignments.map((a) => a.labAreaId);
+
+  if (requestedAreaId !== undefined && !allowedAreaIds.includes(requestedAreaId)) {
+    return { allowedAreaIds, forbidden: true };
+  }
+
+  return { allowedAreaIds, forbidden: false };
+}
 
 export const getDashboardSummary = async (
   _req: Request,
@@ -56,9 +94,26 @@ export const getCostRealByExamReport = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    const requestedAreaId = req.query.labAreaId
+      ? Number(req.query.labAreaId)
+      : undefined;
+    const { allowedAreaIds, forbidden } = await resolveAllowedAreaIdsForUser(
+      req,
+      requestedAreaId
+    );
+    if (forbidden) {
+      res.status(403).json({
+        status: 'FORBIDDEN',
+        message: 'No tiene permisos para consultar reportes financieros de esta área',
+      });
+      return;
+    }
+
     const filter = {
       examId: req.query.examId ? Number(req.query.examId) : undefined,
-      labAreaId: req.query.labAreaId ? Number(req.query.labAreaId) : undefined,
+      labExamId: req.query.labExamId ? Number(req.query.labExamId) : undefined,
+      labAreaId: requestedAreaId,
+      allowedAreaIds,
       startDate: req.query.startDate as string | undefined,
       endDate: req.query.endDate as string | undefined,
     };
@@ -80,8 +135,24 @@ export const getFinancialConsolidatedByAreaReport = async (
   next: NextFunction
 ): Promise<void> => {
   try {
+    const requestedAreaId = req.query.labAreaId
+      ? Number(req.query.labAreaId)
+      : undefined;
+    const { allowedAreaIds, forbidden } = await resolveAllowedAreaIdsForUser(
+      req,
+      requestedAreaId
+    );
+    if (forbidden) {
+      res.status(403).json({
+        status: 'FORBIDDEN',
+        message: 'No tiene permisos para consultar el consolidado financiero de esta área',
+      });
+      return;
+    }
+
     const filter = {
-      labAreaId: req.query.labAreaId ? Number(req.query.labAreaId) : undefined,
+      labAreaId: requestedAreaId,
+      allowedAreaIds,
       startDate: req.query.startDate as string | undefined,
       endDate: req.query.endDate as string | undefined,
     };

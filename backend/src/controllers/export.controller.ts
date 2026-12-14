@@ -8,12 +8,21 @@ import {
 } from '../queues/export.queue.js';
 
 export const downloadInventoryValuationCSV = async (
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const csvContent = await ExportService.exportInventoryValuationCSV();
+    const query = req.query as {
+      productId?: string;
+      categoryId?: string;
+      locationId?: string;
+    };
+    const csvContent = await ExportService.exportInventoryValuationCSV({
+      productId: query.productId,
+      categoryId: query.categoryId ? Number(query.categoryId) : undefined,
+      locationId: query.locationId ? Number(query.locationId) : undefined,
+    });
     const filename = `valorizacion_inventario_${new Date().toISOString().split('T')[0]}.csv`;
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -25,12 +34,23 @@ export const downloadInventoryValuationCSV = async (
 };
 
 export const downloadKardexCSV = async (
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const csvContent = await ExportService.exportKardexCSV();
+    const query = req.query as {
+      startDate?: string;
+      endDate?: string;
+      productId?: string;
+      locationId?: string;
+    };
+    const csvContent = await ExportService.exportKardexCSV({
+      startDate: query.startDate,
+      endDate: query.endDate,
+      productId: query.productId,
+      locationId: query.locationId ? Number(query.locationId) : undefined,
+    });
     const filename = `kardex_movimientos_${new Date().toISOString().split('T')[0]}.csv`;
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -47,17 +67,16 @@ export const createExportJob = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { type } = req.body as { type?: string };
-    const allowedTypes: ExportJobType[] = ['inventory-valuation', 'kardex'];
-
-    if (!type || !allowedTypes.includes(type as ExportJobType)) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message:
-          'Tipo de exportación inválido. Valores permitidos: inventory-valuation, kardex',
-      });
-      return;
-    }
+    const { type, filters } = req.body as {
+      type: ExportJobType;
+      filters?: {
+        startDate?: string;
+        endDate?: string;
+        productId?: string;
+        categoryId?: number;
+        locationId?: number;
+      };
+    };
 
     const userRoles = req.user?.roles || [];
     if (
@@ -72,10 +91,7 @@ export const createExportJob = async (
       return;
     }
 
-    const job = await enqueueExportJob(
-      type as ExportJobType,
-      req.user?.id || 0
-    );
+    const job = await enqueueExportJob(type, req.user?.id || 0, filters);
 
     res.status(202).json({
       status: 'ACCEPTED',

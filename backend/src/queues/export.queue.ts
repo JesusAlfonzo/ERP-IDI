@@ -8,13 +8,19 @@ import {
 import { CacheService } from '../services/cache.service.js';
 import { ExportService } from '../services/export.service.js';
 import { RealtimeService } from '../services/realtime.service.js';
+import { logger } from '../config/logger.js';
+import type { ExportFiltersDTO } from '../schemas/export.schema.js';
 
 export type ExportJobType = 'inventory-valuation' | 'kardex';
+
+const GENERIC_EXPORT_ERROR_MESSAGE =
+  'No se pudo completar la exportación. Intente nuevamente o contacte al administrador.';
 
 export interface ExportJobPayload {
   type: ExportJobType;
   requestedById: number;
   createdAt: string;
+  filters?: ExportFiltersDTO;
 }
 
 export interface ExportJobResult {
@@ -58,11 +64,14 @@ function buildFilename(type: ExportJobType): string {
     : `kardex_movimientos_${date}.csv`;
 }
 
-async function generateExportCSV(type: ExportJobType): Promise<string> {
+async function generateExportCSV(
+  type: ExportJobType,
+  filters?: ExportFiltersDTO
+): Promise<string> {
   if (type === 'inventory-valuation') {
-    return ExportService.exportInventoryValuationCSV();
+    return ExportService.exportInventoryValuationCSV(filters);
   }
-  return ExportService.exportKardexCSV();
+  return ExportService.exportKardexCSV(filters);
 }
 
 function cleanupExpiredFallbackJobs(): void {
@@ -105,8 +114,8 @@ export function startExportWorker(): Worker<ExportJobPayload> | null {
   exportWorker = new Worker<ExportJobPayload>(
     EXPORT_QUEUE_NAME,
     async (job: Job<ExportJobPayload>) => {
-      const { type, requestedById, createdAt } = job.data;
-      const csv = await generateExportCSV(type);
+      const { type, requestedById, createdAt, filters } = job.data;
+      const csv = await generateExportCSV(type, filters);
       const filename = buildFilename(type);
       const completedAt = new Date().toISOString();
 
@@ -143,11 +152,15 @@ export function startExportWorker(): Worker<ExportJobPayload> | null {
   );
 
   exportWorker.on('failed', (job, err) => {
+    logger.error(
+      { err, jobId: job?.id, type: job?.data?.type },
+      'Error procesando job de exportación en BullMQ'
+    );
     if (job?.data?.requestedById) {
       RealtimeService.notifyExportFailed(job.data.requestedById, {
         jobId: String(job.id),
         type: job.data.type,
-        error: err.message,
+        error: GENERIC_EXPORT_ERROR_MESSAGE,
       });
     }
   });
@@ -163,7 +176,8 @@ export function startExportWorker(): Worker<ExportJobPayload> | null {
 
 export async function enqueueExportJob(
   type: ExportJobType,
-  requestedById: number
+  requestedById: number,
+  filters?: ExportFiltersDTO
 ): Promise<ExportJobStatus> {
   const createdAt = new Date().toISOString();
 
@@ -175,6 +189,7 @@ export async function enqueueExportJob(
         type,
         requestedById,
         createdAt,
+        ...(filters ? { filters } : {}),
       });
 
       return {
@@ -208,7 +223,7 @@ export async function enqueueExportJob(
   setImmediate(async () => {
     entry.status.status = 'active';
     try {
-      const csv = await generateExportCSV(type);
+      const csv = await generateExportCSV(type, filters);
       const filename = buildFilename(type);
       const completedAt = new Date().toISOString();
       entry.result = {
@@ -232,12 +247,16 @@ export async function enqueueExportJob(
         completedAt,
       });
     } catch (err) {
+      logger.error(
+        { err, jobId, type },
+        'Error procesando job de exportación en modo fallback'
+      );
       entry.status.status = 'failed';
-      entry.status.error = (err as Error).message;
+      entry.status.error = GENERIC_EXPORT_ERROR_MESSAGE;
       RealtimeService.notifyExportFailed(requestedById, {
         jobId,
         type,
-        error: (err as Error).message,
+        error: GENERIC_EXPORT_ERROR_MESSAGE,
       });
     }
   });
@@ -283,7 +302,10 @@ export async function getExportJobStatus(
       mode: 'bullmq',
       requestedById: job.data.requestedById,
       filename: returnValue?.filename,
-      error: job.failedReason || undefined,
+      error:
+        mappedStatus === 'failed' || job.failedReason
+          ? GENERIC_EXPORT_ERROR_MESSAGE
+          : undefined,
       createdAt: job.data.createdAt,
       completedAt: returnValue?.completedAt,
     };

@@ -168,9 +168,11 @@ export function getSocketStats(): SocketStats {
     };
   }
 
+  const connections = ioInstance.engine?.clientsCount ?? 0;
+
   return {
     status: 'ACTIVE',
-    connections: ioInstance.engine.clientsCount,
+    connections,
     adapter: adapterMode,
   };
 }

@@ -89,24 +89,33 @@ export async function pingRedis(): Promise<RedisHealthStatus> {
     return 'DISCONNECTED';
   }
 
-  try {
-    if (client.status === 'wait') {
-      await client.connect();
-    }
-    if (client.status !== 'ready') {
-      return 'DISCONNECTED';
-    }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Redis ping timeout')), 1500);
+    timer.unref?.();
+  });
 
+  try {
     const pong = await Promise.race([
-      client.ping(),
-      new Promise<string>((_, reject) =>
-        setTimeout(() => reject(new Error('Redis ping timeout')), 1500)
-      ),
+      (async () => {
+        if (client.status === 'wait') {
+          await client.connect();
+        }
+        if (client.status !== 'ready') {
+          return null;
+        }
+        return client.ping();
+      })(),
+      timeoutPromise,
     ]);
 
     return pong === 'PONG' ? 'CONNECTED' : 'DISCONNECTED';
   } catch {
     return 'DISCONNECTED';
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 

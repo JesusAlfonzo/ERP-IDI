@@ -741,4 +741,116 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
       expect(resInactProd.body.message).toMatch(/deshabilitado/i);
     });
   });
+
+  // =========================================================================
+  // 1. MÁQUINA DE ESTADOS (PATCH /:id/status)
+  // =========================================================================
+  describe('1. Máquina de estados', () => {
+    it('1.1 Debe permitir transiciones válidas: BORRADOR -> EN_COTIZACION, BORRADOR -> CANCELADA y EN_COTIZACION -> CANCELADA', async () => {
+      const req1 = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const resToCot = await request(app)
+        .patch(`/api/purchase-requisitions/${req1.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'EN_COTIZACION' });
+      expect(resToCot.status).toBe(200);
+      expect(resToCot.body.data.status).toBe('EN_COTIZACION');
+
+      const resCotToCanc = await request(app)
+        .patch(`/api/purchase-requisitions/${req1.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'CANCELADA' });
+      expect(resCotToCanc.status).toBe(200);
+      expect(resCotToCanc.body.data.status).toBe('CANCELADA');
+
+      const req2 = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const resBorToCanc = await request(app)
+        .patch(`/api/purchase-requisitions/${req2.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'CANCELADA' });
+      expect(resBorToCanc.status).toBe(200);
+      expect(resBorToCanc.body.data.status).toBe('CANCELADA');
+    });
+
+    it('1.2 Debe rechazar (409 CONFLICT) la transición manual a ADJUDICADA vía PATCH /:id/status', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const res1 = await request(app)
+        .patch(`/api/purchase-requisitions/${reqBor.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'ADJUDICADA' });
+      expect(res1.status).toBe(409);
+      expect(res1.body.status).toBe('CONFLICT');
+
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const res2 = await request(app)
+        .patch(`/api/purchase-requisitions/${reqCot.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'ADJUDICADA' });
+      expect(res2.status).toBe(409);
+      expect(res2.body.status).toBe('CONFLICT');
+    });
+
+    it('1.3 Debe bloquear (409 CONFLICT) cualquier cambio de estado sobre una preorden ya ADJUDICADA', async () => {
+      const reqAdj = await createRequisitionInDb(PurchaseRequisitionStatus.ADJUDICADA);
+
+      for (const nextStatus of ['BORRADOR', 'EN_COTIZACION', 'CANCELADA', 'ADJUDICADA']) {
+        const res = await request(app)
+          .patch(`/api/purchase-requisitions/${reqAdj.id}/status`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ status: nextStatus });
+        expect(res.status).toBe(409);
+        expect(res.body.status).toBe('CONFLICT');
+      }
+
+      const verify = await prisma.purchaseRequisition.findUnique({ where: { id: reqAdj.id } });
+      expect(verify?.status).toBe(PurchaseRequisitionStatus.ADJUDICADA);
+    });
+
+    it('1.4 Debe bloquear (409 CONFLICT) cualquier cambio de estado sobre una preorden ya CANCELADA', async () => {
+      const reqCanc = await createRequisitionInDb(PurchaseRequisitionStatus.CANCELADA);
+
+      for (const nextStatus of ['BORRADOR', 'EN_COTIZACION', 'ADJUDICADA', 'CANCELADA']) {
+        const res = await request(app)
+          .patch(`/api/purchase-requisitions/${reqCanc.id}/status`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ status: nextStatus });
+        expect(res.status).toBe(409);
+        expect(res.body.status).toBe('CONFLICT');
+      }
+
+      const verify = await prisma.purchaseRequisition.findUnique({ where: { id: reqCanc.id } });
+      expect(verify?.status).toBe(PurchaseRequisitionStatus.CANCELADA);
+    });
+
+    it('1.5 Debe bloquear (409 CONFLICT) retrocesos (EN_COTIZACION -> BORRADOR) y transiciones redundantes', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const resSameBor = await request(app)
+        .patch(`/api/purchase-requisitions/${reqBor.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'BORRADOR' });
+      expect(resSameBor.status).toBe(409);
+
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const resBack = await request(app)
+        .patch(`/api/purchase-requisitions/${reqCot.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'BORRADOR' });
+      expect(resBack.status).toBe(409);
+
+      const resSameCot = await request(app)
+        .patch(`/api/purchase-requisitions/${reqCot.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'EN_COTIZACION' });
+      expect(resSameCot.status).toBe(409);
+    });
+
+    it('1.6 Debe rechazar estados inexistentes con 400 VALIDATION_ERROR', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+      const res = await request(app)
+        .patch(`/api/purchase-requisitions/${reqBor.id}/status`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({ status: 'APROBADA' });
+      expect(res.status).toBe(400);
+      expect(res.body.status).toBe('VALIDATION_ERROR');
+    });
+  });
 });

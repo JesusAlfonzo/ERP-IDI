@@ -18,6 +18,21 @@ function createHttpError(
   return err;
 }
 
+const ALLOWED_STATUS_TRANSITIONS: Record<
+  PurchaseRequisitionStatus,
+  PurchaseRequisitionStatus[]
+> = {
+  [PurchaseRequisitionStatus.BORRADOR]: [
+    PurchaseRequisitionStatus.EN_COTIZACION,
+    PurchaseRequisitionStatus.CANCELADA,
+  ],
+  [PurchaseRequisitionStatus.EN_COTIZACION]: [
+    PurchaseRequisitionStatus.CANCELADA,
+  ],
+  [PurchaseRequisitionStatus.ADJUDICADA]: [],
+  [PurchaseRequisitionStatus.CANCELADA]: [],
+};
+
 export interface CreatePurchaseRequisitionItemDTO {
   productId: bigint;
   unitId: number;
@@ -370,21 +385,45 @@ export class PurchaseRequisitionService {
   }
 
   static async updateStatus(id: bigint, status: PurchaseRequisitionStatus) {
-    const requisition = await prisma.purchaseRequisition.findUnique({
-      where: { id },
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<
+        { id: bigint; status: PurchaseRequisitionStatus }[]
+      >`SELECT id, status FROM purchase_requisitions WHERE id = ${id} FOR UPDATE`;
 
-    if (!requisition) {
-      throw createHttpError(404, 'Preorden de compra no encontrada', 'NOT_FOUND');
-    }
+      const current = rows[0];
+      if (!current) {
+        throw createHttpError(
+          404,
+          'Preorden de compra no encontrada',
+          'NOT_FOUND'
+        );
+      }
 
-    const updated = await prisma.purchaseRequisition.update({
-      where: { id },
-      data: { status },
-      include: {
-        items: true,
-        orders: true,
-      },
+      if (status === PurchaseRequisitionStatus.ADJUDICADA) {
+        throw createHttpError(
+          409,
+          'La preorden solo puede pasar a ADJUDICADA mediante la conversión a orden de compra',
+          'CONFLICT'
+        );
+      }
+
+      const allowedNext = ALLOWED_STATUS_TRANSITIONS[current.status] ?? [];
+      if (!allowedNext.includes(status)) {
+        throw createHttpError(
+          409,
+          `Transición de estado no permitida: ${current.status} -> ${status}`,
+          'CONFLICT'
+        );
+      }
+
+      return tx.purchaseRequisition.update({
+        where: { id },
+        data: { status },
+        include: {
+          items: true,
+          orders: true,
+        },
+      });
     });
 
     void DashboardService.invalidateCache();

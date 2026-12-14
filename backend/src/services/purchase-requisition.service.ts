@@ -199,16 +199,41 @@ export class PurchaseRequisitionService {
     for (const item of data.items) {
       const prod = productMap.get(item.productId.toString());
       if (!prod) {
-        throw new Error(`Producto con ID ${item.productId} no encontrado`);
+        throw createHttpError(
+          404,
+          `Producto con ID ${item.productId} no encontrado`,
+          'NOT_FOUND'
+        );
       }
       if (!prod.isActive) {
-        throw new Error(
-          `El producto "${prod.name}" está deshabilitado y no puede incluirse en nuevas preórdenes de compra.`
+        throw createHttpError(
+          409,
+          `El producto "${prod.name}" está deshabilitado y no puede incluirse en nuevas preórdenes de compra.`,
+          'CONFLICT'
+        );
+      }
+    }
+
+    const uniqueUnitIds = Array.from(new Set(data.items.map((it) => it.unitId)));
+    const dbUnits = await prisma.unit.findMany({
+      where: { id: { in: uniqueUnitIds } },
+      select: { id: true },
+    });
+    const unitIdSet = new Set(dbUnits.map((u) => u.id));
+    for (const unitId of uniqueUnitIds) {
+      if (!unitIdSet.has(unitId)) {
+        throw createHttpError(
+          404,
+          `La unidad de medida con ID ${unitId} no existe`,
+          'NOT_FOUND'
         );
       }
     }
 
     return prisma.$transaction(async (tx) => {
+      // Serializar la asignación de correlativo anual PRE-YYYY-XXXX
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001002)`;
+
       const currentYear = new Date().getFullYear();
       const latest = await tx.purchaseRequisition.findFirst({
         where: { requisitionNumber: { startsWith: `PRE-${currentYear}-` } },
@@ -233,7 +258,18 @@ export class PurchaseRequisitionService {
           where: { id: departmentId },
         });
         if (!dep) {
-          throw new Error(`Departamento con ID ${departmentId} no existe`);
+          throw createHttpError(
+            404,
+            `Departamento con ID ${departmentId} no existe`,
+            'NOT_FOUND'
+          );
+        }
+        if (!dep.isActive) {
+          throw createHttpError(
+            409,
+            `El departamento "${dep.name}" está inactivo y no puede recibir nuevas preórdenes de compra`,
+            'CONFLICT'
+          );
         }
         if (!departmentSection) {
           departmentSection = dep.name;

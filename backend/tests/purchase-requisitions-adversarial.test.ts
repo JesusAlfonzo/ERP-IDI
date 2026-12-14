@@ -545,4 +545,200 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
       ).toBe(200);
     });
   });
+
+  // =========================================================================
+  // 3. ÍTEMS, LÍMITES NUMÉRICOS E INTEGRIDAD DE CATÁLOGOS
+  // =========================================================================
+  describe('3. Ítems y límites numéricos', () => {
+    it('3.1 Debe rechazar lista de ítems vacía o ausente con 400 VALIDATION_ERROR', async () => {
+      const resEmpty = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Sin ítems',
+          items: [],
+        });
+      expect(resEmpty.status).toBe(400);
+      expect(resEmpty.body.status).toBe('VALIDATION_ERROR');
+
+      const resMissing = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Sin propiedad items',
+        });
+      expect(resMissing.status).toBe(400);
+      expect(resMissing.body.status).toBe('VALIDATION_ERROR');
+    });
+
+    it('3.2 Debe rechazar quantityRequested en 0, negativo, >2 decimales o overflow Decimal(12,2)', async () => {
+      const invalidQuantities: unknown[] = [0, -5, 0.001, 1.123, 99_999_999_999.99, 'abc'];
+
+      for (const qty of invalidQuantities) {
+        const res = await request(app)
+          .post('/api/purchase-requisitions')
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({
+            departmentId: activeDeptId,
+            justification: 'Prueba límite cantidad',
+            items: [
+              {
+                productId: Number(activeProductId),
+                unitId: baseUnitId,
+                quantityRequested: qty,
+              },
+            ],
+          });
+        expect(res.status).toBe(400);
+        expect(res.body.status).toBe('VALIDATION_ERROR');
+      }
+    });
+
+    it('3.3 Debe rechazar estimatedPrice en 0, negativo, >4 decimales o overflow, y aceptar null/omitido', async () => {
+      const invalidPrices: unknown[] = [0, -10, 10.12345, 100_000_000_000_000, 'invalid'];
+
+      for (const price of invalidPrices) {
+        const res = await request(app)
+          .post('/api/purchase-requisitions')
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({
+            departmentId: activeDeptId,
+            justification: 'Prueba límite precio estimado',
+            items: [
+              {
+                productId: Number(activeProductId),
+                unitId: baseUnitId,
+                quantityRequested: 2,
+                estimatedPrice: price,
+              },
+            ],
+          });
+        expect(res.status).toBe(400);
+        expect(res.body.status).toBe('VALIDATION_ERROR');
+      }
+
+      const resNullPrice = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Precio estimado nulo permitido',
+          items: [
+            {
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityRequested: 2.25,
+              estimatedPrice: null,
+            },
+          ],
+        });
+      expect(resNullPrice.status).toBe(201);
+      createdRequisitionIds.push(BigInt(resNullPrice.body.data.id));
+    });
+
+    it('3.4 Debe rechazar productos duplicados en el mismo payload de creación', async () => {
+      const res = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Productos duplicados',
+          items: [
+            { productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 2 },
+            { productId: Number(activeProductId), unitId: purchaseUnitId, quantityRequested: 3 },
+          ],
+        });
+      expect(res.status).toBe(400);
+      expect(res.body.status).toBe('VALIDATION_ERROR');
+    });
+
+    it('3.5 Debe rechazar justificación vacía/solo espacios y departmentSection solo espacios sin departmentId', async () => {
+      const resBlankJust = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: '    ',
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resBlankJust.status).toBe(400);
+      expect(resBlankJust.body.status).toBe('VALIDATION_ERROR');
+
+      const resBlankDept = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentSection: '   ',
+          justification: 'Justificación válida',
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resBlankDept.status).toBe(400);
+      expect(resBlankDept.body.status).toBe('VALIDATION_ERROR');
+    });
+
+    it('3.6 Debe validar existencia y estado activo de departamento, unidad y producto (404/409 sin P2003)', async () => {
+      // Departamento inexistente -> 404
+      const resNoDep = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: 999999999,
+          justification: 'Dep inexistente',
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resNoDep.status).toBe(404);
+      expect(resNoDep.body.status).toBe('NOT_FOUND');
+
+      // Departamento inactivo -> 409
+      const resInactDep = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: inactiveDeptId,
+          justification: 'Dep inactivo',
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resInactDep.status).toBe(409);
+      expect(resInactDep.body.status).toBe('CONFLICT');
+
+      // Unidad inexistente -> 404 (nunca P2003)
+      const resNoUnit = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Unidad inexistente',
+          items: [{ productId: Number(activeProductId), unitId: 999999999, quantityRequested: 1 }],
+        });
+      expect(resNoUnit.status).toBe(404);
+      expect(resNoUnit.body.status).toBe('NOT_FOUND');
+
+      // Producto inexistente -> 404
+      const resNoProd = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Producto inexistente',
+          items: [{ productId: 999999999, unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resNoProd.status).toBe(404);
+      expect(resNoProd.body.status).toBe('NOT_FOUND');
+
+      // Producto inactivo -> 409
+      const resInactProd = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentId: activeDeptId,
+          justification: 'Producto inactivo',
+          items: [{ productId: Number(inactiveProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resInactProd.status).toBe(409);
+      expect(resInactProd.body.status).toBe('CONFLICT');
+      expect(resInactProd.body.message).toMatch(/deshabilitado/i);
+    });
+  });
 });

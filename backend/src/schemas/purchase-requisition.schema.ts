@@ -6,7 +6,7 @@ import {
   StockQuantitySchema,
 } from './stock-adjustment.schema.js';
 
-const MAX_DECIMAL_18_4 = 99_999_999_999_999.9999;
+const MAX_DECIMAL_18_4_EXCLUSIVE = 100_000_000_000_000; // 10^14 exacto en IEEE-754
 
 function hasAtMostDecimals(val: number, maxDecimals: number): boolean {
   if (!Number.isFinite(val)) return false;
@@ -35,12 +35,12 @@ const PositiveDecimal18_4Schema = z
     if (
       !Number.isFinite(num) ||
       num <= 0 ||
-      num > MAX_DECIMAL_18_4 ||
+      num >= MAX_DECIMAL_18_4_EXCLUSIVE ||
       !hasAtMostDecimals(num, 4)
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Debe ser un número finito mayor a 0, hasta ${MAX_DECIMAL_18_4} y con máximo 4 decimales`,
+        message: 'Debe ser un número finito mayor a 0, menor a 10^14 y con máximo 4 decimales',
       });
     }
   })

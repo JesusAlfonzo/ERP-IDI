@@ -201,7 +201,7 @@ export class OrderService {
     return order;
   }
 
-  private static async computeOrderCalculations(data: {
+  static async computeOrderCalculations(data: {
     supplierId: number;
     currency?: string;
     currencyId?: number;
@@ -422,6 +422,12 @@ export class OrderService {
       }
 
       const baseQuantity = item.quantityOrdered * multiplier;
+      if (!Number.isFinite(baseQuantity) || baseQuantity >= 10_000_000_000) {
+        throw createHttpError(
+          400,
+          'La cantidad base resultante (quantityOrdered × factor de conversión) excede el límite permitido'
+        );
+      }
       const isExempt = item.isExempt ?? product.isTaxExempt;
       const taxRate = isExempt ? 0.0 : 16.0;
       const lineSubtotal =
@@ -430,6 +436,12 @@ export class OrderService {
         ? 0.0
         : Math.round(lineSubtotal * 0.16 * 100) / 100;
       const totalLine = Math.round((lineSubtotal + lineTax) * 100) / 100;
+      if (!Number.isFinite(totalLine) || totalLine >= 1e16) {
+        throw createHttpError(
+          400,
+          'El monto de línea excede el límite máximo permitido'
+        );
+      }
 
       if (isExempt) {
         exemptAmount += lineSubtotal;
@@ -505,6 +517,20 @@ export class OrderService {
     const taxTotal = taxAmount;
     const total = totalAmount;
 
+    if (
+      !Number.isFinite(totalAmount) ||
+      !Number.isFinite(totalAmountBs) ||
+      !Number.isFinite(totalAmountUsd) ||
+      totalAmount >= 1e16 ||
+      totalAmountBs >= 1e16 ||
+      totalAmountUsd >= 1e16
+    ) {
+      throw createHttpError(
+        400,
+        'El monto total calculado de la orden excede el límite máximo permitido'
+      );
+    }
+
     return {
       supplierId: Number(data.supplierId),
       currencyCode,
@@ -541,24 +567,8 @@ export class OrderService {
         items: data.items,
       }));
 
-    // Serializar la asignación de correlativo anual para evitar colisiones P2002
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001001)`;
-
-    const currentYear = new Date().getFullYear();
-    const latestOrder = await tx.order.findFirst({
-      where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
-      orderBy: { orderNumber: 'desc' },
-    });
-
-    let nextSeq = 1;
-    if (latestOrder) {
-      const parts = latestOrder.orderNumber.split('-');
-      const seqStr = parts[2];
-      const seq = seqStr ? parseInt(seqStr, 10) : NaN;
-      if (!isNaN(seq)) nextSeq = seq + 1;
-    }
-    const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
-
+    // Orden global de bloqueos: SIEMPRE bloquear primero purchase_requisitions FOR UPDATE
+    // y luego pg_advisory_xact_lock(7001001) para prevenir deadlocks ABBA (40P01).
     if (data.requisitionId) {
       const reqRows = await tx.$queryRaw<
         { id: bigint; status: PurchaseRequisitionStatus }[]
@@ -579,6 +589,24 @@ export class OrderService {
         );
       }
     }
+
+    // Serializar la asignación de correlativo anual para evitar colisiones P2002
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001001)`;
+
+    const currentYear = new Date().getFullYear();
+    const latestOrder = await tx.order.findFirst({
+      where: { orderNumber: { startsWith: `ORD-${currentYear}-` } },
+      orderBy: { orderNumber: 'desc' },
+    });
+
+    let nextSeq = 1;
+    if (latestOrder) {
+      const parts = latestOrder.orderNumber.split('-');
+      const seqStr = parts[2];
+      const seq = seqStr ? parseInt(seqStr, 10) : NaN;
+      if (!isNaN(seq)) nextSeq = seq + 1;
+    }
+    const orderNumber = `ORD-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
 
     const createdOrder = await tx.order.create({
       data: {

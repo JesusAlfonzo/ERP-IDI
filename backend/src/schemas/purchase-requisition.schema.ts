@@ -153,6 +153,7 @@ export const ConvertRequisitionToOrderSchema = z
     }
 
     const seenProducts = new Set<string>();
+    const seenItemIds = new Set<string>();
     data.items.forEach((item, idx) => {
       const key = item.productId.toString();
       if (seenProducts.has(key)) {
@@ -163,5 +164,17 @@ export const ConvertRequisitionToOrderSchema = z
         });
       }
       seenProducts.add(key);
+
+      if (item.itemId !== undefined) {
+        const itemKey = item.itemId.toString();
+        if (seenItemIds.has(itemKey)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `El ítem de preorden #${itemKey} está duplicado en la conversión`,
+            path: ['items', idx, 'itemId'],
+          });
+        }
+        seenItemIds.add(itemKey);
+      }
     });
   });

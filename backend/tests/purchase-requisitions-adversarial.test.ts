@@ -296,8 +296,8 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
   // 5. VALIDACIÓN ESTRICTA (.strict()) Y RBAC
   // =========================================================================
   describe('5. Validación estricta y RBAC', () => {
-    it('5.1 Debe rechazar IDs malformados con 400 VALIDATION_ERROR en todos los endpoints /:id', async () => {
-      const badIds = ['abc', '0', '-5', '1.5'];
+    it('5.1 Debe rechazar IDs malformados y overflow BIGINT (> int8 max) con 400 VALIDATION_ERROR en todos los endpoints /:id', async () => {
+      const badIds = ['abc', '0', '-5', '1.5', '9223372036854775808', '9999999999999999999'];
 
       for (const badId of badIds) {
         const resGet = await request(app)
@@ -702,6 +702,18 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
         });
       expect(resInactDep.status).toBe(409);
       expect(resInactDep.body.status).toBe('CONFLICT');
+
+      // Departamento inactivo vía departmentSection (sin departmentId) -> 409
+      const resInactDepSection = await request(app)
+        .post('/api/purchase-requisitions')
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          departmentSection: `DepInact-${RUN_TAG}`,
+          justification: 'Dep inactivo por nombre',
+          items: [{ productId: Number(activeProductId), unitId: baseUnitId, quantityRequested: 1 }],
+        });
+      expect(resInactDepSection.status).toBe(409);
+      expect(resInactDepSection.body.status).toBe('CONFLICT');
 
       // Unidad inexistente -> 404 (nunca P2003)
       const resNoUnit = await request(app)
@@ -1155,6 +1167,52 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
       expect(resForeign.status).toBe(404);
       expect(resForeign.body.status).toBe('NOT_FOUND');
 
+      // itemId existente en la misma preorden pero con productId distinto -> 400
+      const resMismatch = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [
+            {
+              itemId: Number(reqCot.items[0]!.id),
+              productId: Number(secondActiveProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 2,
+              unitPrice: 10,
+            },
+          ],
+        });
+      expect(resMismatch.status).toBe(400);
+
+      // itemId duplicado en la misma conversión -> 400 VALIDATION_ERROR
+      const resDupItemId = await request(app)
+        .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+        .set('Authorization', `Bearer ${comprasToken}`)
+        .send({
+          supplierId: activeSalesSupplierId,
+          currencyId: usdCurrencyId,
+          items: [
+            {
+              itemId: Number(reqCot.items[0]!.id),
+              productId: Number(activeProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 1,
+              unitPrice: 10,
+            },
+            {
+              itemId: Number(reqCot.items[0]!.id),
+              productId: Number(secondActiveProductId),
+              unitId: baseUnitId,
+              quantityOrdered: 1,
+              unitPrice: 10,
+            },
+          ],
+        });
+      expect(resDupItemId.status).toBe(400);
+      expect(resDupItemId.body.status).toBe('VALIDATION_ERROR');
+
       const verify = await prisma.purchaseRequisition.findUnique({ where: { id: reqCot.id } });
       expect(verify?.status).toBe(PurchaseRequisitionStatus.EN_COTIZACION);
       expect(await prisma.order.count({ where: { requisitionId: reqCot.id } })).toBe(0);
@@ -1391,6 +1449,49 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
 
       const numbers = new Set(results.map((r) => r.body.data.requisitionNumber));
       expect(numbers.size).toBe(3);
+    });
+
+    it('4.5 Carrera simultánea convert-to-order vs POST /api/orders con mismo requisitionId debe serializar sin deadlock P2034 (201 + 409)', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const itemPayload = [
+        {
+          productId: Number(activeProductId),
+          unitId: baseUnitId,
+          quantityOrdered: 3,
+          unitPrice: 20,
+        },
+      ];
+
+      const [resConvert, resDirectOrder] = await Promise.all([
+        request(app)
+          .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({
+            supplierId: activeSalesSupplierId,
+            currencyId: usdCurrencyId,
+            exchangeRate: 80,
+            items: itemPayload,
+          }),
+        request(app)
+          .post('/api/orders')
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({
+            supplierId: activeSalesSupplierId,
+            currencyId: usdCurrencyId,
+            exchangeRate: 80,
+            requisitionId: Number(reqCot.id),
+            items: itemPayload,
+          }),
+      ]);
+
+      const statuses = [resConvert.status, resDirectOrder.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([201, 409]);
+
+      const winner = resConvert.status === 201 ? resConvert : resDirectOrder;
+      createdOrderIds.push(BigInt(winner.body.data.id));
+
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqCot.id } });
+      expect(ordersCount).toBe(1);
     });
   });
 });

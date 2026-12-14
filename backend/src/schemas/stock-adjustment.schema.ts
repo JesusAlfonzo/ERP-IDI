@@ -12,6 +12,8 @@ function hasAtMostDecimals(val: number, maxDecimals: number): boolean {
   return Math.abs(Math.round(val * factor) - val * factor) < 1e-9;
 }
 
+const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
+
 export const PositiveBigIntSchema = z
   .union([z.number(), z.string()])
   .superRefine((val, ctx) => {
@@ -25,10 +27,10 @@ export const PositiveBigIntSchema = z
       return;
     }
     const trimmed = val.trim();
-    if (!/^[1-9]\d{0,18}$/.test(trimmed)) {
+    if (!/^[1-9]\d{0,18}$/.test(trimmed) || BigInt(trimmed) > MAX_PG_BIGINT) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'El identificador debe ser un entero positivo válido',
+        message: 'El identificador debe ser un entero positivo válido dentro del rango BIGINT',
       });
     }
   })

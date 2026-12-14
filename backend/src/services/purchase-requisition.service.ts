@@ -250,14 +250,18 @@ export class PurchaseRequisitionService {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(7001002)`;
 
       const currentYear = new Date().getFullYear();
-      const latest = await tx.purchaseRequisition.findFirst({
-        where: { requisitionNumber: { startsWith: `PRE-${currentYear}-` } },
-        orderBy: { requisitionNumber: 'desc' },
-      });
+      const pattern = `^PRE-${currentYear}-[0-9]+$`;
+      const latestRows = await tx.$queryRaw<{ requisition_number: string }[]>`
+        SELECT requisition_number
+        FROM purchase_requisitions
+        WHERE requisition_number ~ ${pattern}
+        ORDER BY LENGTH(requisition_number) DESC, requisition_number DESC
+        LIMIT 1
+      `;
 
       let nextSeq = 1;
-      if (latest) {
-        const parts = latest.requisitionNumber.split('-');
+      if (latestRows[0]) {
+        const parts = latestRows[0].requisition_number.split('-');
         const seqStr = parts[2];
         const seq = seqStr ? parseInt(seqStr, 10) : NaN;
         if (!isNaN(seq)) nextSeq = seq + 1;
@@ -300,6 +304,13 @@ export class PurchaseRequisitionService {
             },
           });
           if (found) {
+            if (!found.isActive) {
+              throw createHttpError(
+                409,
+                `El departamento "${found.name}" está inactivo y no puede recibir nuevas preórdenes de compra`,
+                'CONFLICT'
+              );
+            }
             departmentId = found.id;
             departmentSection = found.name;
           } else {
@@ -324,7 +335,11 @@ export class PurchaseRequisitionService {
       }
 
       if (!departmentId) {
-        throw new Error('Debe especificar un departamento válido');
+        throw createHttpError(
+          409,
+          'Debe especificar un departamento activo válido',
+          'CONFLICT'
+        );
       }
 
       return tx.purchaseRequisition.create({
@@ -448,6 +463,20 @@ export class PurchaseRequisitionService {
       );
     }
 
+    const precomputedOrderCalc = await OrderService.computeOrderCalculations({
+      supplierId: data.supplierId,
+      currency: data.currency,
+      currencyId: data.currencyId,
+      exchangeRate: data.exchangeRate,
+      items: data.items.map((it) => ({
+        productId: it.productId,
+        unitId: it.unitId,
+        quantityOrdered: it.quantityOrdered,
+        unitPrice: it.unitPrice,
+        isExempt: it.isExempt ?? false,
+      })),
+    });
+
     const { order, requisitionMeta } = await prisma.$transaction(async (tx) => {
       const reqRows = await tx.$queryRaw<
         {
@@ -488,39 +517,54 @@ export class PurchaseRequisitionService {
             id: { in: providedItemIds },
             requisitionId: id,
           },
-          select: { id: true },
+          select: { id: true, productId: true },
         });
-        const ownedSet = new Set(ownedItems.map((oi) => oi.id.toString()));
-        for (const itemId of providedItemIds) {
-          if (!ownedSet.has(itemId.toString())) {
+        const ownedMap = new Map(
+          ownedItems.map((oi) => [oi.id.toString(), oi.productId])
+        );
+        for (const item of data.items) {
+          if (item.itemId === undefined) continue;
+          const ownedProductId = ownedMap.get(item.itemId.toString());
+          if (ownedProductId === undefined) {
             throw createHttpError(
               404,
-              `El ítem #${itemId} no existe o no pertenece a la preorden #${id}`,
+              `El ítem #${item.itemId} no existe o no pertenece a la preorden #${id}`,
               'NOT_FOUND'
+            );
+          }
+          if (ownedProductId !== item.productId) {
+            throw createHttpError(
+              400,
+              `El ítem #${item.itemId} no corresponde al producto #${item.productId} en la preorden #${id}`,
+              'BAD_REQUEST'
             );
           }
         }
       }
 
       // Generar la orden de compra y marcar la preorden como ADJUDICADA atómicamente en tx
-      const createdOrder = await OrderService.createOrderInTx(tx, {
-        supplierId: data.supplierId,
-        currencyId: data.currencyId,
-        currency: data.currency,
-        exchangeRate: data.exchangeRate,
-        requisitionId: requisition.id,
-        notes:
-          data.notes ??
-          `Generada a partir de preorden ${requisition.requisition_number}`,
-        createdById: data.createdById,
-        items: data.items.map((it) => ({
-          productId: it.productId,
-          unitId: it.unitId,
-          quantityOrdered: it.quantityOrdered,
-          unitPrice: it.unitPrice,
-          isExempt: it.isExempt ?? false,
-        })),
-      });
+      const createdOrder = await OrderService.createOrderInTx(
+        tx,
+        {
+          supplierId: data.supplierId,
+          currencyId: data.currencyId,
+          currency: data.currency,
+          exchangeRate: data.exchangeRate,
+          requisitionId: requisition.id,
+          notes:
+            data.notes ??
+            `Generada a partir de preorden ${requisition.requisition_number}`,
+          createdById: data.createdById,
+          items: data.items.map((it) => ({
+            productId: it.productId,
+            unitId: it.unitId,
+            quantityOrdered: it.quantityOrdered,
+            unitPrice: it.unitPrice,
+            isExempt: it.isExempt ?? false,
+          })),
+        },
+        precomputedOrderCalc
+      );
 
       return {
         order: createdOrder,

@@ -12,9 +12,23 @@ import { CacheService } from './cache.service.js';
 const DASHBOARD_METRICS_TTL_SEC = 45;
 const DASHBOARD_NOTIFICATIONS_TTL_SEC = 30;
 
-function buildDashboardUserKey(prefix: string, user: DashboardUserContext): string {
+export interface DashboardDateRange {
+  startDate?: Date;
+  endDate?: Date;
+}
+
+export interface DashboardNotificationsPagination {
+  limit?: number;
+  page?: number;
+}
+
+function buildDashboardUserKey(
+  prefix: string,
+  user: DashboardUserContext,
+  suffix = ''
+): string {
   const rolesKey = [...user.roles].sort().join(',') || 'none';
-  return `dashboard:${prefix}:u:${user.id}:r:${rolesKey}`;
+  return `dashboard:${prefix}:u:${user.id}:r:${rolesKey}${suffix}`;
 }
 
 export interface DashboardUserContext {
@@ -39,7 +53,8 @@ export class DashboardService {
 
   static async getNotifications(
     user: DashboardUserContext,
-    dismissedIds: string[] = []
+    dismissedIds: string[] = [],
+    pagination?: DashboardNotificationsPagination
   ): Promise<SystemNotification[]> {
     const cacheKey = buildDashboardUserKey('notifications', user);
     const allNotifications = await CacheService.getOrSet(
@@ -48,12 +63,21 @@ export class DashboardService {
       () => this.computeNotifications(user)
     );
 
-    if (dismissedIds.length === 0) {
-      return allNotifications;
+    const filtered =
+      dismissedIds.length === 0
+        ? allNotifications
+        : (() => {
+            const dismissedSet = new Set(dismissedIds);
+            return allNotifications.filter((n) => !dismissedSet.has(n.id));
+          })();
+
+    if (pagination?.limit !== undefined) {
+      const page = Math.max(1, pagination.page ?? 1);
+      const start = (page - 1) * pagination.limit;
+      return filtered.slice(start, start + pagination.limit);
     }
 
-    const dismissedSet = new Set(dismissedIds);
-    return allNotifications.filter((n) => !dismissedSet.has(n.id));
+    return filtered;
   }
 
   private static async computeNotifications(
@@ -208,7 +232,7 @@ export class DashboardService {
           take: 12,
         }),
         prisma.product.findMany({
-          where: { isActive: true },
+          where: { isActive: true, minStockAlert: { gt: 0 } },
           select: {
             id: true,
             minStockAlert: true,
@@ -248,11 +272,13 @@ export class DashboardService {
       }
 
       const lowStockCount = products.filter((p) => {
+        const minStock = Number(p.minStockAlert);
+        if (minStock <= 0) return false;
         const total = p.stockBatches.reduce(
           (acc, b) => acc + Number(b.currentQuantity),
           0
         );
-        return total <= Number(p.minStockAlert);
+        return total <= minStock;
       }).length;
 
       if (lowStockCount > 0) {
@@ -447,14 +473,24 @@ export class DashboardService {
     );
   }
 
-  static async getDashboardMetrics(user: DashboardUserContext) {
-    const cacheKey = buildDashboardUserKey('metrics', user);
+  static async getDashboardMetrics(
+    user: DashboardUserContext,
+    dateRange?: DashboardDateRange
+  ) {
+    const rangeSuffix =
+      dateRange?.startDate || dateRange?.endDate
+        ? `:s:${dateRange.startDate?.toISOString() ?? ''}:e:${dateRange.endDate?.toISOString() ?? ''}`
+        : '';
+    const cacheKey = buildDashboardUserKey('metrics', user, rangeSuffix);
     return CacheService.getOrSet(cacheKey, DASHBOARD_METRICS_TTL_SEC, () =>
-      this.computeDashboardMetrics(user)
+      this.computeDashboardMetrics(user, dateRange)
     );
   }
 
-  private static async computeDashboardMetrics(user: DashboardUserContext) {
+  private static async computeDashboardMetrics(
+    user: DashboardUserContext,
+    dateRange?: DashboardDateRange
+  ) {
     const roles = user.roles;
     const isExecutive =
       roles.includes('ADMINISTRADOR') || roles.includes('COORDINADOR');
@@ -467,10 +503,21 @@ export class DashboardService {
       roles.includes('INVESTIGACION') ||
       roles.includes('DOCENCIA');
     const isStaff = isExecutive || roles.includes('ALMACENISTA');
-    const isPurchasing =
-      isExecutive ||
-      roles.includes('COMPRAS') ||
-      roles.includes('ADMINISTRACION');
+    const isPurchasing = isExecutive || roles.includes('COMPRAS');
+    const isFinance = isExecutive || roles.includes('ADMINISTRACION');
+
+    const defaultMonthStart = new Date(
+      new Date().getFullYear(),
+      new Date().getMonth(),
+      1
+    );
+    const periodDateFilter: { gte?: Date; lte?: Date } =
+      dateRange?.startDate || dateRange?.endDate
+        ? {
+            ...(dateRange.startDate ? { gte: dateRange.startDate } : {}),
+            ...(dateRange.endDate ? { lte: dateRange.endDate } : {}),
+          }
+        : { gte: defaultMonthStart };
 
     const result: Record<string, unknown> = {};
 
@@ -491,6 +538,63 @@ export class DashboardService {
     const bcvEur = eurCurr?.exchanges[0]?.rate
       ? Number(eurCurr.exchanges[0].rate)
       : 81.5;
+
+      const computeOrderPaymentUsd = (p: {
+        transactionCurrency: string | null;
+        currencyId?: number | null;
+        amountPaid: unknown;
+        amount: unknown;
+        exchangeRate: unknown;
+        amortizedAmountUsd: unknown;
+      }): number => {
+        let pCurr = (
+          p.transactionCurrency || (p.currencyId === 1 ? 'USD' : 'VED')
+        )
+          .trim()
+          .toUpperCase();
+        if (pCurr === 'VES') pCurr = 'VED';
+
+        const pAmt = Number(p.amountPaid ?? p.amount ?? 0);
+        const pRate = Number(p.exchangeRate || 0);
+        const pAmortUsd = Number(p.amortizedAmountUsd || 0);
+
+        if (pAmortUsd > 0) return pAmortUsd;
+        if (pCurr === 'USD') return pAmt;
+        if (pCurr === 'VED') {
+          const effRate = pRate > 0 ? pRate : bcvUsd;
+          return effRate > 0 ? pAmt / effRate : 0;
+        }
+        if (pCurr === 'EUR') {
+          const rateEur = pRate > 0 ? pRate : bcvEur;
+          return bcvUsd > 0 ? (pAmt * rateEur) / bcvUsd : pAmt;
+        }
+        return pAmt;
+      };
+
+      const computeDirectPaymentUsd = (dp: {
+        transactionCurrency: string | null;
+        amountPaid: unknown;
+        exchangeRate: unknown;
+        equivalentAmountUsd: unknown;
+      }): number => {
+        let curr = (dp.transactionCurrency || 'USD').trim().toUpperCase();
+        if (curr === 'VES') curr = 'VED';
+        const rawAmt = Number(dp.amountPaid ?? 0);
+        const eqUsd = Number(dp.equivalentAmountUsd || 0);
+        const rate = Number(dp.exchangeRate || 0);
+
+        if (eqUsd > 0) return eqUsd;
+        if (curr === 'USD') return rawAmt;
+        if (curr === 'VED') {
+          const effRate = rate > 0 ? rate : bcvUsd;
+          return effRate > 0 ? rawAmt / effRate : 0;
+        }
+        if (curr === 'EUR') {
+          const rateEur = rate > 0 ? rate : bcvEur;
+          return bcvUsd > 0 ? (rawAmt * rateEur) / bcvUsd : rawAmt;
+        }
+        return rawAmt;
+      };
 
     // Función auxiliar para calcular compra y deuda en USD de una orden
     const computeOrderUsd = (ord: {
@@ -805,7 +909,7 @@ export class DashboardService {
             isOutOfStock: currentStock <= 0,
           };
         })
-        .filter((p) => p.currentStock <= p.minStock)
+        .filter((p) => p.minStock > 0 && p.currentStock <= p.minStock)
         .sort((a, b) => a.currentStock - b.currentStock);
 
       const outOfStockCount = lowStockProducts.filter(
@@ -1013,14 +1117,10 @@ export class DashboardService {
           };
         }),
       };
+    }
 
-      // 4. ÁREA DE PAGOS (CUENTAS POR PAGAR, ABONOS, EGRESOS DIRECTOS Y CUENTAS BANCARIAS)
-      const monthStart = new Date(
-        new Date().getFullYear(),
-        new Date().getMonth(),
-        1
-      );
-
+    // 4. ÁREA DE PAGOS (CUENTAS POR PAGAR, ABONOS, EGRESOS DIRECTOS Y CUENTAS BANCARIAS)
+    if (isFinance) {
       const [
         suppliersWithDebtsList,
         orderPaymentsThisMonth,
@@ -1039,10 +1139,10 @@ export class DashboardService {
           },
         }),
         prisma.orderPayment.findMany({
-          where: { paymentDate: { gte: monthStart } },
+          where: { paymentDate: periodDateFilter },
         }),
         prisma.directPayment.findMany({
-          where: { status: 'PAGADA', paymentDate: { gte: monthStart } },
+          where: { status: 'PAGADA', paymentDate: periodDateFilter },
         }),
         prisma.orderPayment.findMany({
           include: {
@@ -1070,7 +1170,7 @@ export class DashboardService {
       let totalHistoricalPaidUsd = 0;
       let pendingOrdersWithDebtCount = 0;
 
-      const suppliersDebtSummary = suppliersWithDebtsList
+      const allSuppliersWithDebt = suppliersWithDebtsList
         .map((sup) => {
           let supPurchasedUsd = 0;
           let supPaidUsd = 0;
@@ -1105,15 +1205,17 @@ export class DashboardService {
           };
         })
         .filter((s) => s.balanceUsd > 0.05)
-        .sort((a, b) => b.balanceUsd - a.balanceUsd)
-        .slice(0, 7);
+        .sort((a, b) => b.balanceUsd - a.balanceUsd);
+
+      const pendingSuppliersWithDebtCount = allSuppliersWithDebt.length;
+      const suppliersDebtSummary = allSuppliersWithDebt.slice(0, 7);
 
       const paidOrdersMonthUsd = orderPaymentsThisMonth.reduce(
-        (acc, p) => acc + Number(p.amortizedAmountUsd || p.amount || 0),
+        (acc, p) => acc + computeOrderPaymentUsd(p),
         0
       );
       const directPaymentsMonthUsd = directPaymentsThisMonth.reduce(
-        (acc, dp) => acc + Number(dp.equivalentAmountUsd || dp.amountPaid || 0),
+        (acc, dp) => acc + computeDirectPaymentUsd(dp),
         0
       );
 
@@ -1187,7 +1289,7 @@ export class DashboardService {
 
       result.paymentsSection = {
         totalDebtUsd: Math.round(totalDebtUsd * 100) / 100,
-        pendingSuppliersWithDebtCount: suppliersDebtSummary.length,
+        pendingSuppliersWithDebtCount,
         pendingOrdersWithDebtCount,
         totalHistoricalPurchasedUsd:
           Math.round(totalHistoricalPurchasedUsd * 100) / 100,
@@ -1204,12 +1306,6 @@ export class DashboardService {
 
     // 5. DIRECCIÓN EJECUTIVA & BALANCES INTEGRALES
     if (isExecutive) {
-      const monthStart = new Date(
-        new Date().getFullYear(),
-        new Date().getMonth(),
-        1
-      );
-
       const [
         allActiveBatches,
         totalProducts,
@@ -1249,10 +1345,10 @@ export class DashboardService {
           include: { payments: true },
         }),
         prisma.directPayment.findMany({
-          where: { paymentDate: { gte: monthStart } },
+          where: { status: 'PAGADA', paymentDate: periodDateFilter },
         }),
         prisma.orderPayment.findMany({
-          where: { paymentDate: { gte: monthStart } },
+          where: { paymentDate: periodDateFilter },
         }),
         prisma.department.findMany({
           where: { isActive: true },
@@ -1284,11 +1380,11 @@ export class DashboardService {
       }
 
       const execDirectPaymentsMonthUsd = directPaymentsMonth.reduce(
-        (acc, dp) => acc + Number(dp.equivalentAmountUsd || dp.amountPaid || 0),
+        (acc, dp) => acc + computeDirectPaymentUsd(dp),
         0
       );
       const execOrderPaymentsMonthUsd = orderPaymentsMonth.reduce(
-        (acc, op) => acc + Number(op.amortizedAmountUsd || op.amount || 0),
+        (acc, op) => acc + computeOrderPaymentUsd(op),
         0
       );
 

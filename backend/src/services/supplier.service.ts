@@ -11,6 +11,22 @@ import {
   normalizeAndValidatePhone,
   normalizeAndValidateRif,
 } from '../utils/venezuela-formatters.js';
+import { normalizeSupplierName } from '../schemas/supplier.schema.js';
+
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error & { statusCode: number; status?: string; existingSupplier?: unknown } {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    status?: string;
+    existingSupplier?: unknown;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
 
 export interface CreateSupplierDTO {
   rifOrId: string;
@@ -264,7 +280,9 @@ export class SupplierService {
         },
       },
     });
-    if (!supplier) throw new Error('Proveedor no encontrado');
+    if (!supplier) {
+      throw createHttpError(404, 'Proveedor no encontrado', 'NOT_FOUND');
+    }
 
     let totalPurchasedBs = 0;
     let totalPaidBs = 0;
@@ -340,7 +358,9 @@ export class SupplierService {
         },
       },
     });
-    if (!supplier) throw new Error('Proveedor no encontrado');
+    if (!supplier) {
+      throw createHttpError(404, 'Proveedor no encontrado', 'NOT_FOUND');
+    }
 
     const targetCurr = (data.transactionCurrency || 'USD').trim().toUpperCase() === 'VES' ? 'VED' : (data.transactionCurrency || 'USD').trim().toUpperCase();
 
@@ -357,7 +377,13 @@ export class SupplierService {
         return summary.balanceAgreed > 0.009;
       });
     }
-    if (!target) throw new Error('El proveedor no tiene saldo pendiente');
+    if (!target) {
+      throw createHttpError(
+        409,
+        'El proveedor no tiene saldo pendiente',
+        'CONFLICT'
+      );
+    }
 
     return PurchaseFinanceService.registerPayment({
       orderId: target.id,
@@ -474,19 +500,14 @@ export class SupplierService {
   static async createSupplier(data: CreateSupplierDTO) {
     const cleanRif = normalizeAndValidateRif(data.rifOrId);
     const cleanPhone = normalizeAndValidatePhone(data.phone);
+    const cleanName = normalizeSupplierName(data.name);
 
-    const existing = await prisma.supplier.findUnique({
-      where: { rifOrId: cleanRif },
-    });
-
-    if (existing) {
-      const error: any = new Error(
-        `Ya existe un proveedor registrado con el RIF/ID ${cleanRif} (${existing.name})`
+    if (!cleanName) {
+      throw createHttpError(
+        400,
+        'La razón social (nombre) es obligatoria y no puede estar vacía',
+        'VALIDATION_ERROR'
       );
-      error.statusCode = 409;
-      error.status = 'CONFLICT';
-      error.existingSupplier = existing;
-      throw error;
     }
 
     const resolvedType =
@@ -495,49 +516,54 @@ export class SupplierService {
         ? data.supplierType
         : SupplierType.VENTAS;
 
-    return prisma.supplier.create({
-      data: {
-        rifOrId: cleanRif,
-        name: data.name.trim(),
-        supplierType: resolvedType,
-        contactName: data.contactName ? data.contactName.trim() : null,
-        phone: cleanPhone,
-        email: data.email ? data.email.trim().toLowerCase() : null,
-        address: data.address ? data.address.trim() : null,
-      },
+    return prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(730200)`;
+
+      const existingByRif = await tx.supplier.findUnique({
+        where: { rifOrId: cleanRif },
+      });
+
+      if (existingByRif) {
+        const error = createHttpError(
+          409,
+          `Ya existe un proveedor registrado con el RIF/ID ${cleanRif} (${existingByRif.name})`,
+          'CONFLICT'
+        );
+        error.existingSupplier = existingByRif;
+        throw error;
+      }
+
+      const existingByName = await tx.supplier.findFirst({
+        where: {
+          name: { equals: cleanName, mode: 'insensitive' },
+        },
+      });
+
+      if (existingByName) {
+        const error = createHttpError(
+          409,
+          `Ya existe un proveedor registrado con la razón social "${existingByName.name}" (${existingByName.rifOrId})`,
+          'CONFLICT'
+        );
+        error.existingSupplier = existingByName;
+        throw error;
+      }
+
+      return tx.supplier.create({
+        data: {
+          rifOrId: cleanRif,
+          name: cleanName,
+          supplierType: resolvedType,
+          contactName: data.contactName ? data.contactName.trim() : null,
+          phone: cleanPhone,
+          email: data.email ? data.email.trim().toLowerCase() : null,
+          address: data.address ? data.address.trim() : null,
+        },
+      });
     });
   }
 
   static async updateSupplier(id: number, data: UpdateSupplierDTO) {
-    const supplier = await prisma.supplier.findUnique({ where: { id } });
-
-    if (!supplier) {
-      const error: any = new Error('Proveedor no encontrado');
-      error.statusCode = 404;
-      error.status = 'NOT_FOUND';
-      throw error;
-    }
-
-    let cleanRif: string | undefined;
-    if (data.rifOrId !== undefined) {
-      cleanRif = normalizeAndValidateRif(data.rifOrId);
-      const duplicate = await prisma.supplier.findFirst({
-        where: {
-          rifOrId: cleanRif,
-          id: { not: id },
-        },
-      });
-
-      if (duplicate) {
-        const error: any = new Error(
-          'Ya existe otro proveedor registrado con este RIF o identificación'
-        );
-        error.statusCode = 409;
-        error.status = 'CONFLICT';
-        throw error;
-      }
-    }
-
     const cleanPhone =
       data.phone !== undefined ? normalizeAndValidatePhone(data.phone) : undefined;
 
@@ -547,27 +573,90 @@ export class SupplierService {
         ? data.supplierType
         : undefined;
 
-    const updated = await prisma.supplier.update({
-      where: { id },
-      data: {
-        ...(cleanRif !== undefined ? { rifOrId: cleanRif } : {}),
-        ...(data.name !== undefined ? { name: data.name.trim() } : {}),
-        ...(resolvedType !== undefined ? { supplierType: resolvedType } : {}),
-        ...(data.contactName !== undefined
-          ? { contactName: data.contactName ? data.contactName.trim() : null }
-          : {}),
-        ...(cleanPhone !== undefined ? { phone: cleanPhone } : {}),
-        ...(data.email !== undefined
-          ? { email: data.email ? data.email.trim().toLowerCase() : null }
-          : {}),
-        ...(data.address !== undefined ? { address: data.address ? data.address.trim() : null } : {}),
-        ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
-      },
-      include: {
-        _count: {
-          select: { orders: true, directPayments: true },
+    let cleanRif: string | undefined;
+    if (data.rifOrId !== undefined) {
+      cleanRif = normalizeAndValidateRif(data.rifOrId);
+    }
+
+    let cleanName: string | undefined;
+    if (data.name !== undefined) {
+      cleanName = normalizeSupplierName(data.name);
+      if (!cleanName) {
+        throw createHttpError(
+          400,
+          'La razón social (nombre) no puede estar vacía',
+          'VALIDATION_ERROR'
+        );
+      }
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(730200)`;
+
+      const supplier = await tx.supplier.findUnique({ where: { id } });
+
+      if (!supplier) {
+        throw createHttpError(404, 'Proveedor no encontrado', 'NOT_FOUND');
+      }
+
+      if (cleanRif !== undefined) {
+        const duplicateRif = await tx.supplier.findFirst({
+          where: {
+            rifOrId: cleanRif,
+            id: { not: id },
+          },
+        });
+
+        if (duplicateRif) {
+          throw createHttpError(
+            409,
+            'Ya existe otro proveedor registrado con este RIF o identificación',
+            'CONFLICT'
+          );
+        }
+      }
+
+      if (cleanName !== undefined) {
+        const duplicateName = await tx.supplier.findFirst({
+          where: {
+            name: { equals: cleanName, mode: 'insensitive' },
+            id: { not: id },
+          },
+        });
+
+        if (duplicateName) {
+          throw createHttpError(
+            409,
+            `Ya existe otro proveedor registrado con la razón social "${duplicateName.name}"`,
+            'CONFLICT'
+          );
+        }
+      }
+
+      return tx.supplier.update({
+        where: { id },
+        data: {
+          ...(cleanRif !== undefined ? { rifOrId: cleanRif } : {}),
+          ...(cleanName !== undefined ? { name: cleanName } : {}),
+          ...(resolvedType !== undefined ? { supplierType: resolvedType } : {}),
+          ...(data.contactName !== undefined
+            ? { contactName: data.contactName ? data.contactName.trim() : null }
+            : {}),
+          ...(cleanPhone !== undefined ? { phone: cleanPhone } : {}),
+          ...(data.email !== undefined
+            ? { email: data.email ? data.email.trim().toLowerCase() : null }
+            : {}),
+          ...(data.address !== undefined
+            ? { address: data.address ? data.address.trim() : null }
+            : {}),
+          ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
         },
-      },
+        include: {
+          _count: {
+            select: { orders: true, directPayments: true },
+          },
+        },
+      });
     });
 
     return serializeBigInt({

@@ -18,12 +18,36 @@ export interface ExchangeRateCheckSummary {
 }
 
 export class AlertCheckService {
+  private static inFlightInventoryChecks = new Map<
+    number,
+    Promise<InventoryAlertsSummary>
+  >();
+  private static inFlightExchangeRateCheck: Promise<ExchangeRateCheckSummary> | null =
+    null;
+
   /**
    * Revisa lotes próximos a vencer (o ya vencidos) y productos bajo stock mínimo.
-   * Invalida caché del dashboard y notifica en tiempo real a los roles de almacén y dirección.
+   * Deduplica ejecuciones concurrentes (single-flight) para evitar notificaciones duplicadas.
    */
-  static async runInventoryAlertsCheck(
+  static runInventoryAlertsCheck(
     daysThreshold = 30
+  ): Promise<InventoryAlertsSummary> {
+    const existing = this.inFlightInventoryChecks.get(daysThreshold);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.executeInventoryAlertsCheck(daysThreshold).finally(
+      () => {
+        this.inFlightInventoryChecks.delete(daysThreshold);
+      }
+    );
+    this.inFlightInventoryChecks.set(daysThreshold, promise);
+    return promise;
+  }
+
+  private static async executeInventoryAlertsCheck(
+    daysThreshold: number
   ): Promise<InventoryAlertsSummary> {
     const now = new Date();
     const todayUtc = new Date(
@@ -117,8 +141,21 @@ export class AlertCheckService {
 
   /**
    * Verifica si existe al menos una tasa BCV registrada para el día actual.
+   * Deduplica ejecuciones concurrentes (single-flight) para evitar alertas duplicadas.
    */
-  static async runExchangeRateCheck(): Promise<ExchangeRateCheckSummary> {
+  static runExchangeRateCheck(): Promise<ExchangeRateCheckSummary> {
+    if (this.inFlightExchangeRateCheck) {
+      return this.inFlightExchangeRateCheck;
+    }
+
+    const promise = this.executeExchangeRateCheck().finally(() => {
+      this.inFlightExchangeRateCheck = null;
+    });
+    this.inFlightExchangeRateCheck = promise;
+    return promise;
+  }
+
+  private static async executeExchangeRateCheck(): Promise<ExchangeRateCheckSummary> {
     const now = new Date();
     const dateStr = now.toISOString().split('T')[0]!;
     const todayUtc = new Date(`${dateStr}T00:00:00.000Z`);

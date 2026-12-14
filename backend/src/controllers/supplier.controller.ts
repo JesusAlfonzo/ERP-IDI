@@ -346,7 +346,7 @@ export const updateSupplier = async (
       ...(address !== undefined
         ? { address: address ? String(address) : null }
         : {}),
-      ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+      ...(isActive !== undefined ? { isActive } : {}),
     });
 
     res.status(200).json({

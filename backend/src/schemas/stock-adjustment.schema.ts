@@ -329,13 +329,22 @@ export const InventorySummaryQuerySchema = z.object({
   lowStockOnly: z.enum(['true', 'false']).optional(),
 });
 
-export const InventoryCatalogQuerySchema = z.object({
-  categoryId: PositiveIntSchema.optional(),
-  search: z.string().trim().max(200).optional(),
-  isReagent: z.enum(['true', 'false']).optional(),
-  includeInactive: z.enum(['true', 'false']).optional(),
-  isActive: z.enum(['true', 'false']).optional(),
-});
+export const InventoryCatalogQuerySchema = z
+  .object({
+    categoryId: PositiveIntSchema.optional(),
+    brandId: PositiveIntSchema.optional(),
+    unitId: PositiveIntSchema.optional(),
+    locationId: PositiveIntSchema.optional(),
+    search: z.string().trim().max(200).optional(),
+    isReagent: z.enum(['true', 'false']).optional(),
+    includeInactive: z.enum(['true', 'false']).optional(),
+    isActive: z.enum(['true', 'false']).optional(),
+    page: PositiveIntSchema.optional(),
+    limit: PositiveIntSchema.refine((v) => v <= 200, {
+      message: 'El límite máximo por página es 200',
+    }).optional(),
+  })
+  .strict();
 
 export const InventoryBatchesQuerySchema = z.object({
   productId: PositiveBigIntSchema.optional(),

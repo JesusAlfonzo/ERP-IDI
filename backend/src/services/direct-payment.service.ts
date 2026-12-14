@@ -503,6 +503,14 @@ export class DirectPaymentService {
         where: { rifOrId: cleanRif },
       });
 
+      if (existing && !existing.isActive) {
+        throw createHttpError(
+          409,
+          `El proveedor "${existing.name}" (${cleanRif}) se encuentra inactivo. Reactívelo desde el módulo de Proveedores antes de asociarlo a una orden de servicio.`,
+          'CONFLICT'
+        );
+      }
+
       if (existing && !ns.promoteIfExists) {
         const error: any = createHttpError(
           409,
@@ -532,10 +540,32 @@ export class DirectPaymentService {
         );
       }
 
-      const rifPattern = /[JVEGPCjvegpc]-?\d{6,9}(-?\d)?/i;
-      const hasRif = rifPattern.test(resolvedBeneficiary);
+      const rifPattern = /\b([JVEGPC]-?\d{6,9}(?:-?\d)?)\b/i;
+      const rifMatch = resolvedBeneficiary.match(rifPattern);
+      const hasRif = Boolean(rifMatch);
 
-      if (!hasRif) {
+      if (hasRif && rifMatch?.[1]) {
+        try {
+          const extractedRif = normalizeAndValidateRif(rifMatch[1]);
+          const matchedByRif = await prisma.supplier.findUnique({
+            where: { rifOrId: extractedRif },
+          });
+          if (matchedByRif) {
+            if (!matchedByRif.isActive) {
+              throw createHttpError(
+                400,
+                `El proveedor "${matchedByRif.name}" se encuentra inactivo`
+              );
+            }
+            resolvedSupplierId = matchedByRif.id;
+          }
+        } catch (err: any) {
+          if (err?.statusCode === 400 && err?.message?.includes('inactivo')) {
+            throw err;
+          }
+          // Si el fragmento no era un RIF normalizable, continuar validación estándar
+        }
+      } else {
         const registeredSupplier = await prisma.supplier.findFirst({
           where: {
             OR: [
@@ -622,6 +652,13 @@ export class DirectPaymentService {
           where: { rifOrId: validatedNewSupplier.rifOrId },
         });
         if (existing) {
+          if (!existing.isActive) {
+            throw createHttpError(
+              409,
+              `El proveedor "${existing.name}" (${existing.rifOrId}) se encuentra inactivo. Reactívelo desde el módulo de Proveedores antes de asociarlo a una orden de servicio.`,
+              'CONFLICT'
+            );
+          }
           const updatedSup = await tx.supplier.update({
             where: { id: existing.id },
             data: {
@@ -629,7 +666,6 @@ export class DirectPaymentService {
                 existing.supplierType === SupplierType.VENTAS
                   ? SupplierType.AMBOS
                   : existing.supplierType,
-              isActive: true,
               ...(!existing.contactName && validatedNewSupplier.contactName
                 ? { contactName: validatedNewSupplier.contactName }
                 : {}),

@@ -1,7 +1,19 @@
 import { prisma } from '../config/prisma.js';
-import { LocationType, BatchStatus } from '@prisma/client';
+import { LocationType, BatchStatus, type Prisma } from '@prisma/client';
 import { CacheService } from './cache.service.js';
 import { InventoryMasterService } from './inventory-master.service.js';
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function sanitizeBatches<T extends { costPrice?: unknown }>(
+  batches: T[],
+  includeCost: boolean
+): Array<T | Omit<T, 'costPrice'>> {
+  if (includeCost) return batches;
+  return batches.map(({ costPrice: _costPrice, ...rest }) => rest);
+}
 
 const CATALOG_TTL_SECONDS = 300;
 const CATALOG_CACHE_KEYS = {
@@ -163,34 +175,62 @@ export class CatalogService {
   static async getCatalog(filter?: {
     search?: string;
     categoryId?: number;
+    brandId?: number;
+    unitId?: number;
+    locationId?: number;
     isReagent?: boolean;
     includeInactive?: boolean;
     isActive?: boolean;
+    page?: number;
+    limit?: number;
+    includeCost?: boolean;
   }) {
+    const andClauses: Prisma.ProductWhereInput[] = [];
+
+    if (filter?.unitId !== undefined) {
+      andClauses.push({
+        OR: [{ baseUnitId: filter.unitId }, { purchaseUnitId: filter.unitId }],
+      });
+    }
+
+    if (filter?.search) {
+      const escapedSearch = escapeLikePattern(filter.search);
+      andClauses.push({
+        OR: [
+          { name: { contains: escapedSearch, mode: 'insensitive' } },
+          { sku: { contains: escapedSearch, mode: 'insensitive' } },
+          { barcode: { contains: escapedSearch, mode: 'insensitive' } },
+          { description: { contains: escapedSearch, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    const where: Prisma.ProductWhereInput = {
+      ...(filter?.isActive !== undefined
+        ? { isActive: filter.isActive }
+        : filter?.includeInactive
+          ? {}
+          : { isActive: true }),
+      ...(filter?.categoryId !== undefined
+        ? { categoryId: filter.categoryId }
+        : {}),
+      ...(filter?.brandId !== undefined ? { brandId: filter.brandId } : {}),
+      ...(filter?.locationId !== undefined
+        ? { stockBatches: { some: { locationId: filter.locationId } } }
+        : {}),
+      ...(filter?.isReagent !== undefined
+        ? { isReagent: filter.isReagent }
+        : {}),
+      ...(andClauses.length > 0 ? { AND: andClauses } : {}),
+    };
+
+    const isPaginated =
+      filter?.page !== undefined || filter?.limit !== undefined;
+    const page = filter?.page ?? 1;
+    const limit = filter?.limit ?? 50;
+
     const products = await prisma.product.findMany({
-      where: {
-        ...(filter?.isActive !== undefined
-          ? { isActive: filter.isActive }
-          : filter?.includeInactive
-            ? {}
-            : { isActive: true }),
-        ...(filter?.categoryId !== undefined
-          ? { categoryId: filter.categoryId }
-          : {}),
-        ...(filter?.isReagent !== undefined
-          ? { isReagent: filter.isReagent }
-          : {}),
-        ...(filter?.search
-          ? {
-              OR: [
-                { name: { contains: filter.search, mode: 'insensitive' } },
-                { sku: { contains: filter.search, mode: 'insensitive' } },
-                { barcode: { contains: filter.search, mode: 'insensitive' } },
-                { description: { contains: filter.search, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
+      where,
       include: {
         category: true,
         brand: true,
@@ -204,22 +244,31 @@ export class CatalogService {
         },
       },
       orderBy: { name: 'asc' },
+      ...(isPaginated ? { skip: (page - 1) * limit, take: limit } : {}),
     });
+
+    const includeCost = filter?.includeCost ?? true;
 
     return products.map((prod) => {
       const totalStock = prod.stockBatches
         .filter((b) => b.status === BatchStatus.DISPONIBLE)
         .reduce((sum, b) => sum + Number(b.currentQuantity), 0);
 
+      const safeBatches = sanitizeBatches(prod.stockBatches, includeCost);
+
       return {
         ...prod,
+        stockBatches: safeBatches,
         totalStock,
-        batches: prod.stockBatches,
+        batches: safeBatches,
       };
     });
   }
 
-  static async getCatalogProductById(id: bigint) {
+  static async getCatalogProductById(
+    id: bigint,
+    options?: { allowInactive?: boolean; includeCost?: boolean }
+  ) {
     const prod = await prisma.product.findUnique({
       where: { id },
       include: {
@@ -236,7 +285,7 @@ export class CatalogService {
       },
     });
 
-    if (!prod) {
+    if (!prod || (!options?.allowInactive && !prod.isActive)) {
       const error: any = new Error('Producto no encontrado en el catálogo');
       error.statusCode = 404;
       throw error;
@@ -246,10 +295,16 @@ export class CatalogService {
       .filter((b) => b.status === BatchStatus.DISPONIBLE)
       .reduce((sum, b) => sum + Number(b.currentQuantity), 0);
 
+    const safeBatches = sanitizeBatches(
+      prod.stockBatches,
+      options?.includeCost ?? true
+    );
+
     return {
       ...prod,
+      stockBatches: safeBatches,
       totalStock,
-      batches: prod.stockBatches,
+      batches: safeBatches,
     };
   }
 }

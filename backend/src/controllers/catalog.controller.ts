@@ -287,30 +287,83 @@ export const getDepartments = async (
 };
 
 // --- PRODUCTOS DEL CATÁLOGO ---
+const INACTIVE_CATALOG_ROLES = new Set([
+  'ADMINISTRADOR',
+  'COMPRAS',
+  'ALMACENISTA',
+]);
+
+const COST_VISIBLE_ROLES = new Set([
+  'ADMINISTRADOR',
+  'COMPRAS',
+  'FINANZAS',
+  'ALMACENISTA',
+]);
+
+function hasAnyRole(req: Request, allowed: Set<string>): boolean {
+  const userRoles = req.user?.roles ?? [];
+  return userRoles.some((role) => allowed.has(role));
+}
+
 export const getCatalogProducts = async (
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { search, categoryId, isReagent, includeInactive, isActive } = req.query;
+    const {
+      search,
+      categoryId,
+      brandId,
+      unitId,
+      locationId,
+      isReagent,
+      includeInactive,
+      isActive,
+      page,
+      limit,
+    } = req.query;
+
+    const wantsInactive = includeInactive === 'true' || isActive === 'false';
+    if (wantsInactive && !hasAnyRole(req, INACTIVE_CATALOG_ROLES)) {
+      res.status(403).json({
+        status: 'FORBIDDEN',
+        message:
+          'Acceso denegado: No tiene permisos para consultar productos inactivos en el catálogo.',
+      });
+      return;
+    }
+
     const filter: {
       search?: string;
       categoryId?: number;
+      brandId?: number;
+      unitId?: number;
+      locationId?: number;
       isReagent?: boolean;
       includeInactive?: boolean;
       isActive?: boolean;
-    } = {};
+      page?: number;
+      limit?: number;
+      includeCost: boolean;
+    } = {
+      includeCost: hasAnyRole(req, COST_VISIBLE_ROLES),
+    };
 
     if (typeof search === 'string' && search.trim() !== '') {
       filter.search = search.trim();
     }
-    if (categoryId) filter.categoryId = Number(categoryId);
+    if (categoryId !== undefined) filter.categoryId = Number(categoryId);
+    if (brandId !== undefined) filter.brandId = Number(brandId);
+    if (unitId !== undefined) filter.unitId = Number(unitId);
+    if (locationId !== undefined) filter.locationId = Number(locationId);
     if (isReagent !== undefined) filter.isReagent = isReagent === 'true';
     if (includeInactive === 'true') filter.includeInactive = true;
     if (isActive === 'true' || isActive === 'false') {
       filter.isActive = isActive === 'true';
     }
+    if (page !== undefined) filter.page = Number(page);
+    if (limit !== undefined) filter.limit = Number(limit);
 
     const products = await CatalogService.getCatalog(filter);
 
@@ -330,7 +383,10 @@ export const getCatalogProductById = async (
 ): Promise<void> => {
   try {
     const id = BigInt(String(req.params.id));
-    const product = await CatalogService.getCatalogProductById(id);
+    const product = await CatalogService.getCatalogProductById(id, {
+      allowInactive: hasAnyRole(req, INACTIVE_CATALOG_ROLES),
+      includeCost: hasAnyRole(req, COST_VISIBLE_ROLES),
+    });
 
     res.status(200).json({
       status: 'SUCCESS',

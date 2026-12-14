@@ -62,6 +62,15 @@ export const errorHandler = (
     }
   }
 
+  // 2b. Errores de validación interna de Prisma ORM (evitar fuga de consultas/schema)
+  if (err instanceof Prisma.PrismaClientValidationError) {
+    res.status(400).json({
+      status: 'VALIDATION_ERROR',
+      message: 'Los parámetros enviados en la solicitud no son válidos',
+    });
+    return;
+  }
+
   // 3. Errores con mensaje estándar de la aplicación
   if (err instanceof Error) {
     const statusCode = (err as any).statusCode || 400;

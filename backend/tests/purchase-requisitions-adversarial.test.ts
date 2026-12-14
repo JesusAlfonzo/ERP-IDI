@@ -1247,4 +1247,150 @@ describe('Adversarial Hardening Suite: /api/purchase-requisitions', () => {
       expect(Number(orderEur.totalAmountBs)).toBe(10440);
     });
   });
+
+  // =========================================================================
+  // 4. CONCURRENCIA TRANSACCIONAL (Promise.all)
+  // =========================================================================
+  describe('4. Concurrencia transaccional (Promise.all)', () => {
+    it('4.1 Dos peticiones simultáneas a convert-to-order sobre la misma preorden deben producir exactamente 1 orden (201 + 409, cero 500)', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+      const payload = {
+        supplierId: activeSalesSupplierId,
+        currencyId: usdCurrencyId,
+        exchangeRate: 80,
+        items: [
+          {
+            productId: Number(activeProductId),
+            unitId: baseUnitId,
+            quantityOrdered: 5,
+            unitPrice: 25,
+          },
+        ],
+      };
+
+      const [resA, resB] = await Promise.all([
+        request(app)
+          .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send(payload),
+        request(app)
+          .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+          .set('Authorization', `Bearer ${administracionToken}`)
+          .send(payload),
+      ]);
+
+      const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([201, 409]);
+
+      const winner = resA.status === 201 ? resA : resB;
+      createdOrderIds.push(BigInt(winner.body.data.id));
+
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqCot.id } });
+      expect(ordersCount).toBe(1);
+
+      const verifyReq = await prisma.purchaseRequisition.findUnique({ where: { id: reqCot.id } });
+      expect(verifyReq?.status).toBe(PurchaseRequisitionStatus.ADJUDICADA);
+    });
+
+    it('4.2 Carrera simultánea convert-to-order vs PATCH /:id/status CANCELADA debe serializar sin inconsistencias', async () => {
+      const reqCot = await createRequisitionInDb(PurchaseRequisitionStatus.EN_COTIZACION);
+
+      const [resConvert, resCancel] = await Promise.all([
+        request(app)
+          .post(`/api/purchase-requisitions/${reqCot.id}/convert-to-order`)
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({
+            supplierId: activeSalesSupplierId,
+            currencyId: usdCurrencyId,
+            exchangeRate: 80,
+            items: [
+              {
+                productId: Number(activeProductId),
+                unitId: baseUnitId,
+                quantityOrdered: 2,
+                unitPrice: 30,
+              },
+            ],
+          }),
+        request(app)
+          .patch(`/api/purchase-requisitions/${reqCot.id}/status`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ status: 'CANCELADA' }),
+      ]);
+
+      // Ninguna debe devolver 500
+      expect(resConvert.status).not.toBe(500);
+      expect(resCancel.status).not.toBe(500);
+
+      const verifyReq = await prisma.purchaseRequisition.findUnique({ where: { id: reqCot.id } });
+      const ordersCount = await prisma.order.count({ where: { requisitionId: reqCot.id } });
+
+      if (resConvert.status === 201) {
+        createdOrderIds.push(BigInt(resConvert.body.data.id));
+        expect(resCancel.status).toBe(409);
+        expect(verifyReq?.status).toBe(PurchaseRequisitionStatus.ADJUDICADA);
+        expect(ordersCount).toBe(1);
+      } else {
+        expect(resConvert.status).toBe(409);
+        expect(resCancel.status).toBe(200);
+        expect(verifyReq?.status).toBe(PurchaseRequisitionStatus.CANCELADA);
+        expect(ordersCount).toBe(0);
+      }
+    });
+
+    it('4.3 Dos peticiones simultáneas a PATCH /:id/status sobre la misma preorden deben resultar en 200 + 409', async () => {
+      const reqBor = await createRequisitionInDb(PurchaseRequisitionStatus.BORRADOR);
+
+      const [resA, resB] = await Promise.all([
+        request(app)
+          .patch(`/api/purchase-requisitions/${reqBor.id}/status`)
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send({ status: 'EN_COTIZACION' }),
+        request(app)
+          .patch(`/api/purchase-requisitions/${reqBor.id}/status`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ status: 'EN_COTIZACION' }),
+      ]);
+
+      const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+    });
+
+    it('4.4 Tres creaciones simultáneas (POST /) deben generar 3 correlativos PRE-YYYY-XXXX únicos sin P2002', async () => {
+      const makePayload = (idx: number) => ({
+        departmentId: activeDeptId,
+        justification: `Creación concurrente #${idx}`,
+        items: [
+          {
+            productId: Number(activeProductId),
+            unitId: baseUnitId,
+            quantityRequested: idx + 1,
+          },
+        ],
+      });
+
+      const results = await Promise.all([
+        request(app)
+          .post('/api/purchase-requisitions')
+          .set('Authorization', `Bearer ${comprasToken}`)
+          .send(makePayload(1)),
+        request(app)
+          .post('/api/purchase-requisitions')
+          .set('Authorization', `Bearer ${administracionToken}`)
+          .send(makePayload(2)),
+        request(app)
+          .post('/api/purchase-requisitions')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send(makePayload(3)),
+      ]);
+
+      for (const res of results) {
+        expect(res.status).toBe(201);
+        createdRequisitionIds.push(BigInt(res.body.data.id));
+      }
+
+      const numbers = new Set(results.map((r) => r.body.data.requisitionNumber));
+      expect(numbers.size).toBe(3);
+    });
+  });
 });

@@ -4,6 +4,20 @@ import { RealtimeService } from './realtime.service.js';
 import { PurchaseRequisitionStatus, Prisma } from '@prisma/client';
 import { OrderService } from './order.service.js';
 
+function createHttpError(
+  statusCode: number,
+  message: string,
+  status?: string
+): Error {
+  const err = new Error(message) as Error & {
+    statusCode?: number;
+    status?: string;
+  };
+  err.statusCode = statusCode;
+  if (status) err.status = status;
+  return err;
+}
+
 export interface CreatePurchaseRequisitionItemDTO {
   productId: bigint;
   unitId: number;
@@ -163,7 +177,7 @@ export class PurchaseRequisitionService {
     });
 
     if (!requisition) {
-      throw new Error('Preorden de compra no encontrada');
+      throw createHttpError(404, 'Preorden de compra no encontrada', 'NOT_FOUND');
     }
 
     return requisition;
@@ -325,7 +339,7 @@ export class PurchaseRequisitionService {
     });
 
     if (!requisition) {
-      throw new Error('Preorden no encontrada');
+      throw createHttpError(404, 'Preorden de compra no encontrada', 'NOT_FOUND');
     }
 
     const updated = await prisma.purchaseRequisition.update({
@@ -358,7 +372,7 @@ export class PurchaseRequisitionService {
     });
 
     if (!requisition) {
-      throw new Error('Preorden no encontrada');
+      throw createHttpError(404, 'Preorden de compra no encontrada', 'NOT_FOUND');
     }
 
     if (requisition.status === PurchaseRequisitionStatus.CANCELADA) {

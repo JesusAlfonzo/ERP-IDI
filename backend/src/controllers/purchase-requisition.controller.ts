@@ -98,39 +98,18 @@ export const createRequisition = async (
 
     const { departmentId, departmentSection, justification, notes, items } = req.body;
 
-    if ((!departmentId && (!departmentSection || String(departmentSection).trim().length === 0)) || !justification) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'El departamento y la justificación son campos obligatorios.',
-      });
-      return;
-    }
-
-    if (!Array.isArray(items) || items.length === 0) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message: 'Debe incluir al menos un ítem o insumo a cotizar.',
-      });
-      return;
-    }
-
-    const formattedItems = items.map((it: any) => ({
-      productId: BigInt(it.productId),
-      unitId: Number(it.unitId),
-      quantityRequested: Number(it.quantityRequested),
-      estimatedPrice:
-        it.estimatedPrice !== undefined && it.estimatedPrice !== null
-          ? Number(it.estimatedPrice)
-          : null,
-    }));
-
     const requisition = await PurchaseRequisitionService.createRequisition({
-      departmentId: departmentId ? Number(departmentId) : undefined,
-      departmentSection: departmentSection ? String(departmentSection) : undefined,
-      justification: String(justification),
-      notes: notes ? String(notes) : null,
+      departmentId,
+      departmentSection,
+      justification,
+      notes: notes ?? null,
       createdById: req.user.id,
-      items: formattedItems,
+      items: items.map((it: { productId: bigint; unitId: number; quantityRequested: number; estimatedPrice?: number | null }) => ({
+        productId: it.productId,
+        unitId: it.unitId,
+        quantityRequested: it.quantityRequested,
+        estimatedPrice: it.estimatedPrice ?? null,
+      })),
     });
 
     res.status(201).json({
@@ -234,32 +213,30 @@ export const convertRequisitionToOrder = async (
 
     const { supplierId, currencyId, currency, exchangeRate, notes, items } = req.body;
 
-    if (!supplierId || (!currencyId && !currency) || !Array.isArray(items) || items.length === 0) {
-      res.status(400).json({
-        status: 'BAD_REQUEST',
-        message:
-          'Proveedor, moneda e ítems con precios son requeridos para adjudicar la compra.',
-      });
-      return;
-    }
-
-    const formattedItems = items.map((it: any) => ({
-      itemId: it.itemId ? BigInt(it.itemId) : undefined,
-      productId: BigInt(it.productId),
-      unitId: Number(it.unitId),
-      quantityOrdered: Number(it.quantityOrdered),
-      unitPrice: Number(it.unitPrice),
-      isExempt: Boolean(it.isExempt),
-    }));
-
     const order = await PurchaseRequisitionService.convertToOrder(BigInt(id), {
-      supplierId: Number(supplierId),
-      currencyId: currencyId ? Number(currencyId) : undefined,
-      currency: currency ? String(currency) : undefined,
-      exchangeRate: exchangeRate ? Number(exchangeRate) : undefined,
-      notes: notes ? String(notes) : null,
+      supplierId,
+      currencyId,
+      currency,
+      exchangeRate: exchangeRate ?? undefined,
+      notes: notes ?? null,
       createdById: req.user.id,
-      items: formattedItems,
+      items: items.map(
+        (it: {
+          itemId?: bigint;
+          productId: bigint;
+          unitId: number;
+          quantityOrdered: number;
+          unitPrice: number;
+          isExempt?: boolean;
+        }) => ({
+          itemId: it.itemId,
+          productId: it.productId,
+          unitId: it.unitId,
+          quantityOrdered: it.quantityOrdered,
+          unitPrice: it.unitPrice,
+          isExempt: it.isExempt,
+        })
+      ),
     });
 
     res.status(201).json({

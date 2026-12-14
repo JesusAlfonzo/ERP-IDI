@@ -8,6 +8,18 @@ import {
 } from '../controllers/purchase-requisition.controller.js';
 import { authenticateJWT } from '../middlewares/auth.middleware.js';
 import { requireRoles } from '../middlewares/role.middleware.js';
+import {
+  validateParams,
+  validateQuery,
+  validateRequest,
+} from '../middlewares/validate.middleware.js';
+import {
+  ConvertRequisitionToOrderSchema,
+  CreateRequisitionSchema,
+  ListRequisitionsQuerySchema,
+  RequisitionIdParamSchema,
+  UpdateRequisitionStatusSchema,
+} from '../schemas/purchase-requisition.schema.js';
 
 const router: Router = Router();
 
@@ -17,12 +29,14 @@ router.use(authenticateJWT);
 router.get(
   '/',
   requireRoles(['ADMINISTRADOR', 'COMPRAS', 'ALMACENISTA', 'ADMINISTRACION']),
+  validateQuery(ListRequisitionsQuerySchema),
   getRequisitions
 );
 
 router.get(
   '/:id',
   requireRoles(['ADMINISTRADOR', 'COMPRAS', 'ALMACENISTA', 'ADMINISTRACION']),
+  validateParams(RequisitionIdParamSchema),
   getRequisitionById
 );
 
@@ -30,6 +44,7 @@ router.get(
 router.post(
   '/',
   requireRoles(['ADMINISTRADOR', 'COMPRAS', 'ADMINISTRACION']),
+  validateRequest(CreateRequisitionSchema),
   createRequisition
 );
 
@@ -37,6 +52,8 @@ router.post(
 router.patch(
   '/:id/status',
   requireRoles(['ADMINISTRADOR', 'COMPRAS', 'ADMINISTRACION']),
+  validateParams(RequisitionIdParamSchema),
+  validateRequest(UpdateRequisitionStatusSchema),
   updateRequisitionStatus
 );
 
@@ -44,6 +61,8 @@ router.patch(
 router.post(
   '/:id/convert-to-order',
   requireRoles(['ADMINISTRADOR', 'COMPRAS', 'ADMINISTRACION']),
+  validateParams(RequisitionIdParamSchema),
+  validateRequest(ConvertRequisitionToOrderSchema),
   convertRequisitionToOrder
 );
 

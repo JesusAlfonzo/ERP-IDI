@@ -15,6 +15,10 @@ import {
 } from "@/services/inventory-master.service";
 import { InventoryClientService } from "@/services/inventory.service";
 import { UserService, type UserItem } from "@/services/user.service";
+import {
+  BankAccountService,
+  type BankAccountItem,
+} from "@/services/bank-account.service";
 import { downloadCsv } from "@/lib/csv";
 import { cn } from "@/lib/utils";
 import type { Supplier } from "@/types/purchasing";
@@ -44,6 +48,7 @@ import {
   Users,
   ClipboardList,
   Columns,
+  Landmark,
 } from "lucide-react";
 
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
@@ -117,6 +122,15 @@ const REPORT_TYPE_CONFIG: Record<
     defaultDocTitle: "REPORTE DE COMPRAS Y PAGOS",
     activeClass:
       "data-[state=active]:text-emerald-600 dark:data-[state=active]:text-emerald-400",
+  },
+  TREASURY_PAYMENTS: {
+    label: "Pagos",
+    title: "Pagos y Tesorería",
+    description: "Pagos ejecutados, órdenes de pago y movimientos bancarios",
+    icon: Landmark,
+    defaultDocTitle: "REPORTE DE PAGOS Y TESORERÍA",
+    activeClass:
+      "data-[state=active]:text-teal-600 dark:data-[state=active]:text-teal-400",
   },
   PREORDERS: {
     label: "Preórdenes",
@@ -264,6 +278,38 @@ const VIEW_COLUMNS_MAP: Record<string, ColumnDefinition[]> = {
       bold: true,
     },
   ],
+  TREASURY_PAYMENTS_EXECUTED: [
+    { key: "pago", label: "N° Pago", width: "11%", bold: true },
+    { key: "fecha", label: "Fecha", width: "9%" },
+    { key: "ordenPago", label: "Orden de Pago", width: "12%" },
+    { key: "beneficiario", label: "Beneficiario / Origen", width: "18%" },
+    { key: "cuenta", label: "Cuenta / Método", width: "16%" },
+    { key: "monto", label: "Monto Pagado", width: "11%", align: "right", bold: true },
+    { key: "equivUsd", label: "Equiv. ($)", width: "9%", align: "right", bold: true },
+    { key: "referencia", label: "Referencia", width: "7%" },
+    { key: "estado", label: "Estado", width: "7%", align: "center" },
+  ],
+  TREASURY_PAYMENT_ORDERS: [
+    { key: "orden", label: "Orden de Pago", width: "12%", bold: true },
+    { key: "fecha", label: "Fecha", width: "9%" },
+    { key: "origen", label: "Origen", width: "13%" },
+    { key: "beneficiario", label: "Beneficiario", width: "17%" },
+    { key: "concepto", label: "Concepto", width: "18%" },
+    { key: "total", label: "Total Deuda", width: "10%", align: "right", bold: true },
+    { key: "pagado", label: "Pagado", width: "7%", align: "right" },
+    { key: "pendiente", label: "Saldo", width: "7%", align: "right", bold: true },
+    { key: "estado", label: "Estado", width: "7%", align: "center" },
+  ],
+  TREASURY_BANK_MOVEMENTS: [
+    { key: "fecha", label: "Fecha", width: "10%" },
+    { key: "cuenta", label: "Cuenta Bancaria", width: "18%", bold: true },
+    { key: "tipo", label: "Tipo", width: "9%", align: "center" },
+    { key: "referencia", label: "Referencia", width: "12%" },
+    { key: "descripcion", label: "Descripción", width: "23%" },
+    { key: "monto", label: "Monto", width: "11%", align: "right", bold: true },
+    { key: "equivUsd", label: "Equiv. ($)", width: "9%", align: "right" },
+    { key: "usuario", label: "Usuario", width: "8%" },
+  ],
   PREORDERS: [
     { key: "preorden", label: "Código", width: "12%", bold: true },
     { key: "fecha", label: "Fecha", width: "10%" },
@@ -363,6 +409,9 @@ export function CustomReportBuilder() {
   const [paymentsSubView, setPaymentsSubView] = useState<
     "ORDERS" | "SUPPLIERS" | "DIRECT"
   >("ORDERS");
+  const [treasurySubView, setTreasurySubView] = useState<
+    "EXECUTED" | "ORDERS" | "MOVEMENTS"
+  >("EXECUTED");
 
   // Filtros
   const [activeDatePreset, setActiveDatePreset] = useState<
@@ -377,6 +426,10 @@ export function CustomReportBuilder() {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>("");
   const [selectedStatus, setSelectedStatus] = useState<string>("");
   const [selectedMovementType, setSelectedMovementType] = useState<string>("");
+  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>("");
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<string>("");
+  const [selectedCurrency, setSelectedCurrency] = useState<string>("");
+  const [selectedSourceType, setSelectedSourceType] = useState<string>("");
   const [searchTerm, setSearchTerm] = useState<string>("");
 
   // Paginación
@@ -431,6 +484,7 @@ export function CustomReportBuilder() {
   const [departments, setDepartments] = useState<DepartmentItem[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<BankAccountItem[]>([]);
 
   // Datos del reporte
   const [reportData, setReportData] = useState<CustomReportData | null>(null);
@@ -441,12 +495,13 @@ export function CustomReportBuilder() {
     let isMounted = true;
     const loadMasters = async () => {
       try {
-        const [usrs, sups, deps, prods, cats] = await Promise.all([
+        const [usrs, sups, deps, prods, cats, accs] = await Promise.all([
           UserService.getUsers().catch(() => []),
           PurchasingClientService.getSuppliers().catch(() => []),
           InventoryMasterService.getDepartments(true).catch(() => []),
           InventoryClientService.getProducts({ includeInactive: true }).catch(() => []),
           InventoryClientService.getCategories().catch(() => []),
+          BankAccountService.getBankAccounts().catch(() => []),
         ]);
         if (isMounted) {
           setUsersList(usrs);
@@ -454,6 +509,7 @@ export function CustomReportBuilder() {
           setDepartments(deps);
           setProducts(prods);
           setCategories(cats);
+          setBankAccounts(accs);
         }
       } catch {
         // Silencioso
@@ -476,8 +532,15 @@ export function CustomReportBuilder() {
           ? "SUPPLIER_DIRECT"
           : "SUPPLIER_ORDERS";
     }
+    if (reportType === "TREASURY_PAYMENTS") {
+      return treasurySubView === "ORDERS"
+        ? "TREASURY_PAYMENT_ORDERS"
+        : treasurySubView === "MOVEMENTS"
+          ? "TREASURY_BANK_MOVEMENTS"
+          : "TREASURY_PAYMENTS_EXECUTED";
+    }
     return reportType;
-  }, [reportType, userSubView, paymentsSubView]);
+  }, [reportType, userSubView, paymentsSubView, treasurySubView]);
 
   const availableColumnsForView = useMemo(
     () => VIEW_COLUMNS_MAP[currentViewKey] || [],
@@ -523,6 +586,10 @@ export function CustomReportBuilder() {
     setCustomTitle(REPORT_TYPE_CONFIG[type].defaultDocTitle);
     setSelectedStatus("");
     setSelectedMovementType("");
+    setSelectedBankAccountId("");
+    setSelectedPaymentMethod("");
+    setSelectedCurrency("");
+    setSelectedSourceType("");
     setCurrentPage(1);
   };
 
@@ -575,6 +642,10 @@ export function CustomReportBuilder() {
     setSelectedCategoryId("");
     setSelectedStatus("");
     setSelectedMovementType("");
+    setSelectedBankAccountId("");
+    setSelectedPaymentMethod("");
+    setSelectedCurrency("");
+    setSelectedSourceType("");
     setSearchTerm("");
     setCurrentPage(1);
   };
@@ -589,6 +660,10 @@ export function CustomReportBuilder() {
       selectedCategoryId ||
       selectedStatus ||
       selectedMovementType ||
+      selectedBankAccountId ||
+      selectedPaymentMethod ||
+      selectedCurrency ||
+      selectedSourceType ||
       searchTerm,
   );
 
@@ -608,6 +683,15 @@ export function CustomReportBuilder() {
         categoryId: selectedCategoryId ? Number(selectedCategoryId) : undefined,
         movementType: selectedMovementType || undefined,
         status: selectedStatus || undefined,
+        bankAccountId: selectedBankAccountId
+          ? Number(selectedBankAccountId)
+          : undefined,
+        paymentMethod: selectedPaymentMethod || undefined,
+        currency: selectedCurrency || undefined,
+        sourceType: (selectedSourceType || undefined) as
+          | "PURCHASE_ORDER"
+          | "SERVICE_ORDER"
+          | undefined,
         search: searchTerm || undefined,
       };
 
@@ -631,6 +715,10 @@ export function CustomReportBuilder() {
     selectedCategoryId,
     selectedMovementType,
     selectedStatus,
+    selectedBankAccountId,
+    selectedPaymentMethod,
+    selectedCurrency,
+    selectedSourceType,
     searchTerm,
   ]);
 
@@ -656,6 +744,15 @@ export function CustomReportBuilder() {
             : undefined,
           movementType: selectedMovementType || undefined,
           status: selectedStatus || undefined,
+          bankAccountId: selectedBankAccountId
+            ? Number(selectedBankAccountId)
+            : undefined,
+          paymentMethod: selectedPaymentMethod || undefined,
+          currency: selectedCurrency || undefined,
+          sourceType: (selectedSourceType || undefined) as
+            | "PURCHASE_ORDER"
+            | "SERVICE_ORDER"
+            | undefined,
           search: searchTerm || undefined,
         };
         const data = await ReportClientService.getCustomReport(filters);
@@ -689,6 +786,10 @@ export function CustomReportBuilder() {
     selectedCategoryId,
     selectedMovementType,
     selectedStatus,
+    selectedBankAccountId,
+    selectedPaymentMethod,
+    selectedCurrency,
+    selectedSourceType,
     searchTerm,
   ]);
 
@@ -714,12 +815,22 @@ export function CustomReportBuilder() {
       }
       return reportData.orders || [];
     }
+    if (reportType === "TREASURY_PAYMENTS") {
+      if (treasurySubView === "ORDERS") {
+        return reportData.paymentOrders || [];
+      }
+      if (treasurySubView === "MOVEMENTS") {
+        return reportData.bankMovements || [];
+      }
+      return reportData.payments || [];
+    }
     return reportData.rows || [];
   }, [
     reportData,
     reportType,
     userSubView,
     paymentsSubView,
+    treasurySubView,
     selectedMovementType,
   ]);
 
@@ -869,6 +980,50 @@ export function CustomReportBuilder() {
           montoUsd: `$${Number(row.equivalentAmountUsd || 0).toFixed(2)}`,
         };
       }
+      if (currentViewKey === "TREASURY_PAYMENTS_EXECUTED") {
+        return {
+          pago: row.paymentNumber || "---",
+          fecha: row.paymentDate
+            ? new Date(row.paymentDate).toLocaleDateString("es-VE")
+            : "---",
+          ordenPago: row.paymentOrderNumber || "---",
+          beneficiario: `${row.beneficiary || "---"} (${row.sourceRef || ""})`,
+          cuenta: `${row.bankAccountName || "---"} · ${row.paymentMethod || ""}`,
+          monto: `${row.currency || "USD"} ${Number(row.amountPaid || 0).toFixed(2)}`,
+          equivUsd: `$${Number(row.equivalentUsd || 0).toFixed(2)}`,
+          referencia: row.referenceNumber || "-",
+          estado: row.status || "---",
+        };
+      }
+      if (currentViewKey === "TREASURY_PAYMENT_ORDERS") {
+        return {
+          orden: row.orderNumber || "---",
+          fecha: row.createdAt
+            ? new Date(row.createdAt).toLocaleDateString("es-VE")
+            : "---",
+          origen: `${row.sourceType === "PURCHASE_ORDER" ? "OC" : "OS"} · ${row.sourceRef || ""}`,
+          beneficiario: row.beneficiary || "---",
+          concepto: row.concept || "---",
+          total: `${row.debtCurrency || "USD"} ${Number(row.totalDebtAmount || 0).toFixed(2)}`,
+          pagado: `${row.debtCurrency || "USD"} ${Number(row.paidAmount || 0).toFixed(2)}`,
+          pendiente: `${row.debtCurrency || "USD"} ${Number(row.remainingBalance || 0).toFixed(2)}`,
+          estado: row.status || "---",
+        };
+      }
+      if (currentViewKey === "TREASURY_BANK_MOVEMENTS") {
+        return {
+          fecha: row.movementDate
+            ? new Date(row.movementDate).toLocaleDateString("es-VE")
+            : "---",
+          cuenta: row.bankAccountName || row.bankName || "---",
+          tipo: row.type || "---",
+          referencia: row.referenceNumber || "-",
+          descripcion: row.description || "---",
+          monto: `${row.currency || "USD"} ${Number(row.amount || 0).toFixed(2)}`,
+          equivUsd: `$${Number(row.equivalentDebtAmount || 0).toFixed(2)}`,
+          usuario: row.createdBy || "---",
+        };
+      }
       if (currentViewKey === "PREORDERS") {
         return {
           preorden: `#${row.requisitionNumber}`,
@@ -1002,6 +1157,29 @@ export function CustomReportBuilder() {
           value: `$${Number(s.totalPendingDebtUsd ?? 0).toFixed(2)}`,
         },
       ];
+    } else if (reportType === "TREASURY_PAYMENTS") {
+      summaryItems = [
+        {
+          label: "Pagos (Conf / Anul)",
+          value: `${s.confirmedPaymentsCount ?? 0} / ${s.annulledPaymentsCount ?? 0}`,
+        },
+        {
+          label: "Desembolsado ($)",
+          value: `$${Number(s.totalDisbursedEquivalentUsd ?? 0).toFixed(2)}`,
+        },
+        {
+          label: "Órdenes de Pago",
+          value: s.paymentOrdersCount ?? 0,
+        },
+        {
+          label: "Deuda Pendiente ($)",
+          value: `$${Number(s.totalPendingDebtUsd ?? 0).toFixed(2)}`,
+        },
+        {
+          label: "Egresos Bancarios ($)",
+          value: `$${Number(s.totalBankOutflowUsd ?? 0).toFixed(2)}`,
+        },
+      ];
     } else if (reportType === "PREORDERS") {
       summaryItems = [
         { label: "Preórdenes", value: s.totalPreorders ?? 0 },
@@ -1037,6 +1215,17 @@ export function CustomReportBuilder() {
     if (selectedStatus) activeFilterParts.push(`Estado: ${selectedStatus}`);
     if (selectedMovementType)
       activeFilterParts.push(`Tipo: ${selectedMovementType}`);
+    if (selectedBankAccountId) {
+      const acc = bankAccounts.find((x) => String(x.id) === selectedBankAccountId);
+      if (acc) activeFilterParts.push(`Cuenta: ${acc.bankName}`);
+    }
+    if (selectedPaymentMethod)
+      activeFilterParts.push(`Método: ${selectedPaymentMethod}`);
+    if (selectedCurrency) activeFilterParts.push(`Moneda: ${selectedCurrency}`);
+    if (selectedSourceType)
+      activeFilterParts.push(
+        `Origen: ${selectedSourceType === "PURCHASE_ORDER" ? "Orden de Compra" : "Orden de Servicio"}`,
+      );
 
     return {
       title: customTitle || config.title,
@@ -1062,9 +1251,14 @@ export function CustomReportBuilder() {
     selectedSupplierId,
     selectedStatus,
     selectedMovementType,
+    selectedBankAccountId,
+    selectedPaymentMethod,
+    selectedCurrency,
+    selectedSourceType,
     usersList,
     departments,
     suppliers,
+    bankAccounts,
   ]);
 
   return (
@@ -1082,7 +1276,7 @@ export function CustomReportBuilder() {
               Reportes
             </h1>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Usuarios, movimientos, solicitudes, compras, preórdenes y lotes
+              Usuarios, movimientos, solicitudes, compras, pagos, preórdenes y lotes
             </p>
           </div>
         </div>
@@ -1361,7 +1555,9 @@ export function CustomReportBuilder() {
             </select>
           )}
 
-          {(reportType === "SUPPLIER_PAYMENTS" || reportType === "KARDEX") && (
+          {(reportType === "SUPPLIER_PAYMENTS" ||
+            reportType === "TREASURY_PAYMENTS" ||
+            reportType === "KARDEX") && (
             <select
               value={selectedSupplierId}
               onChange={(e) => {
@@ -1377,6 +1573,105 @@ export function CustomReportBuilder() {
                 </option>
               ))}
             </select>
+          )}
+
+          {reportType === "TREASURY_PAYMENTS" && (
+            <>
+              <select
+                value={selectedCurrency}
+                onChange={(e) => {
+                  setSelectedCurrency(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="h-9 bg-background border border-border/80 rounded-xl px-3 text-xs font-semibold text-foreground focus:ring-2 focus:ring-ring outline-none cursor-pointer"
+              >
+                <option value="">Todas las monedas</option>
+                <option value="USD">USD</option>
+                <option value="VED">VED (Bs.)</option>
+                <option value="EUR">EUR</option>
+              </select>
+
+              <select
+                value={selectedPaymentMethod}
+                onChange={(e) => {
+                  setSelectedPaymentMethod(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="h-9 bg-background border border-border/80 rounded-xl px-3 text-xs font-semibold text-foreground focus:ring-2 focus:ring-ring outline-none cursor-pointer"
+              >
+                <option value="">Todos los métodos</option>
+                <option value="TRANSFERENCIA">Transferencia</option>
+                <option value="PAGO_MOVIL">Pago Móvil</option>
+                <option value="EFECTIVO">Efectivo</option>
+                <option value="ZELLE">Zelle</option>
+                <option value="TRANSFERENCIA_USD">Transferencia USD</option>
+                <option value="TRANSFERENCIA_BS">Transferencia Bs.</option>
+                <option value="TRANSFERENCIA_NACIONAL">Transferencia Nacional</option>
+                <option value="TRANSFERENCIA_INTERNACIONAL">Transferencia Internacional</option>
+                <option value="EFECTIVO_USD">Efectivo USD</option>
+                <option value="EFECTIVO_BS">Efectivo Bs.</option>
+              </select>
+
+              <select
+                value={selectedSourceType}
+                onChange={(e) => {
+                  setSelectedSourceType(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="h-9 bg-background border border-border/80 rounded-xl px-3 text-xs font-semibold text-foreground focus:ring-2 focus:ring-ring outline-none cursor-pointer"
+              >
+                <option value="">Todos los orígenes</option>
+                <option value="PURCHASE_ORDER">Orden de Compra</option>
+                <option value="SERVICE_ORDER">Orden de Servicio</option>
+              </select>
+
+              <select
+                value={selectedBankAccountId}
+                onChange={(e) => {
+                  setSelectedBankAccountId(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="h-9 bg-background border border-border/80 rounded-xl px-3 text-xs font-semibold text-foreground focus:ring-2 focus:ring-ring outline-none cursor-pointer max-w-[210px]"
+              >
+                <option value="">Todas las cuentas bancarias</option>
+                {bankAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.bankName} ({acc.currency})
+                    {acc.accountNumber ? ` · *${acc.accountNumber.slice(-4)}` : ""}
+                  </option>
+                ))}
+              </select>
+
+              {treasurySubView !== "MOVEMENTS" && (
+                <select
+                  value={selectedStatus}
+                  onChange={(e) => {
+                    setSelectedStatus(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="h-9 bg-background border border-border/80 rounded-xl px-3 text-xs font-semibold text-foreground focus:ring-2 focus:ring-ring outline-none cursor-pointer"
+                >
+                  <option value="">Todos los estados</option>
+                  {treasurySubView === "EXECUTED" ? (
+                    <>
+                      <option value="CONFIRMADO">Confirmados</option>
+                      <option value="BORRADOR">Borrador</option>
+                      <option value="ANULADO">Anulados</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="PENDIENTE_APROBACION">Pendiente Aprobación</option>
+                      <option value="APROBADA">Aprobadas</option>
+                      <option value="PAGADA_PARCIALMENTE">Pagadas Parcial</option>
+                      <option value="PAGADA">Pagadas</option>
+                      <option value="BORRADOR">Borrador</option>
+                      <option value="RECHAZADA">Rechazadas</option>
+                      <option value="ANULADA">Anuladas</option>
+                    </>
+                  )}
+                </select>
+              )}
+            </>
           )}
 
           {reportType === "USER_ACTIVITY" && userSubView === "TIMELINE" && (
@@ -1483,7 +1778,7 @@ export function CustomReportBuilder() {
             </select>
           )}
 
-          {reportType !== "USER_ACTIVITY" && (
+          {reportType !== "USER_ACTIVITY" && reportType !== "TREASURY_PAYMENTS" && (
             <>
               <select
                 value={selectedCategoryId}
@@ -1726,6 +2021,99 @@ export function CustomReportBuilder() {
                     Deuda: $
                     {Number(
                       reportData.summary.totalPendingDebtUsd ?? 0,
+                    ).toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </Badge>
+                </>
+              )}
+
+            {/* 4B. PAGOS Y TESORERÍA */}
+            {reportType === "TREASURY_PAYMENTS" &&
+              reportData?.reportType === "TREASURY_PAYMENTS" &&
+              reportData.summary && (
+                <>
+                  <div className="inline-flex rounded-lg p-0.5 bg-muted border border-border/60 text-xs font-semibold mr-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTreasurySubView("EXECUTED");
+                        setSelectedStatus("");
+                        setCurrentPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-1 rounded-md transition-all cursor-pointer",
+                        treasurySubView === "EXECUTED"
+                          ? "bg-background text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Pagos Ejecutados ({reportData.payments?.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTreasurySubView("ORDERS");
+                        setSelectedStatus("");
+                        setCurrentPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-1 rounded-md transition-all cursor-pointer",
+                        treasurySubView === "ORDERS"
+                          ? "bg-background text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Órdenes de Pago ({reportData.paymentOrders?.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTreasurySubView("MOVEMENTS");
+                        setSelectedStatus("");
+                        setCurrentPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-1 rounded-md transition-all cursor-pointer",
+                        treasurySubView === "MOVEMENTS"
+                          ? "bg-background text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Movimientos ({reportData.bankMovements?.length ?? 0})
+                    </button>
+                  </div>
+
+                  <Badge variant="success" className="font-mono text-xs">
+                    Desembolsado: $
+                    {Number(
+                      reportData.summary.totalDisbursedEquivalentUsd ?? 0,
+                    ).toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </Badge>
+                  <Badge variant="info" className="font-mono text-xs">
+                    USD {Number(reportData.summary.totalByCurrency?.USD ?? 0).toFixed(2)} · VED{" "}
+                    {Number(reportData.summary.totalByCurrency?.VED ?? 0).toFixed(2)}
+                    {Number(reportData.summary.totalByCurrency?.EUR ?? 0) > 0
+                      ? ` · EUR ${Number(reportData.summary.totalByCurrency?.EUR ?? 0).toFixed(2)}`
+                      : ""}
+                  </Badge>
+                  <Badge variant="destructive" className="font-mono text-xs">
+                    Deuda Pendiente: $
+                    {Number(
+                      reportData.summary.totalPendingDebtUsd ?? 0,
+                    ).toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </Badge>
+                  <Badge variant="outline" className="font-mono text-xs">
+                    Egresos Banco: $
+                    {Number(
+                      reportData.summary.totalBankOutflowUsd ?? 0,
                     ).toLocaleString("en-US", {
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
@@ -2715,6 +3103,400 @@ export function CustomReportBuilder() {
                         {isColVisible("montoUsd") && (
                           <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">
                             ${Number(dp.equivalentAmountUsd || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+
+            {/* 4D. TABLA: TESORERÍA -> PAGOS EJECUTADOS */}
+            {reportType === "TREASURY_PAYMENTS" &&
+              treasurySubView === "EXECUTED" && (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/20">
+                      {isColVisible("pago") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          N° Pago
+                        </TableHead>
+                      )}
+                      {isColVisible("fecha") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Fecha
+                        </TableHead>
+                      )}
+                      {isColVisible("ordenPago") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Orden de Pago
+                        </TableHead>
+                      )}
+                      {isColVisible("beneficiario") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Beneficiario / Origen
+                        </TableHead>
+                      )}
+                      {isColVisible("cuenta") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Cuenta / Método
+                        </TableHead>
+                      )}
+                      {isColVisible("monto") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Monto Pagado
+                        </TableHead>
+                      )}
+                      {isColVisible("equivUsd") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Equiv. ($)
+                        </TableHead>
+                      )}
+                      {isColVisible("referencia") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Referencia
+                        </TableHead>
+                      )}
+                      {isColVisible("estado") && (
+                        <TableHead className="py-3.5 px-4 text-center font-bold">
+                          Estado
+                        </TableHead>
+                      )}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {paginatedRows.map((p: any, idx: number) => (
+                      <TableRow
+                        key={`tpay-${p.id ?? idx}-${idx}`}
+                        className="hover:bg-muted/40"
+                      >
+                        {isColVisible("pago") && (
+                          <TableCell className="py-3.5 px-4 font-mono font-bold text-primary whitespace-nowrap">
+                            {p.paymentNumber}
+                          </TableCell>
+                        )}
+                        {isColVisible("fecha") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">
+                            {p.paymentDate
+                              ? new Date(p.paymentDate).toLocaleDateString(
+                                  "es-VE",
+                                )
+                              : "---"}
+                          </TableCell>
+                        )}
+                        {isColVisible("ordenPago") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs font-semibold text-foreground whitespace-nowrap">
+                            {p.paymentOrderNumber}
+                          </TableCell>
+                        )}
+                        {isColVisible("beneficiario") && (
+                          <TableCell className="py-3.5 px-4">
+                            <div className="font-semibold text-foreground truncate max-w-xs">
+                              {p.beneficiary}
+                            </div>
+                            <span className="text-xs font-mono text-muted-foreground">
+                              {p.sourceRef}
+                            </span>
+                          </TableCell>
+                        )}
+                        {isColVisible("cuenta") && (
+                          <TableCell className="py-3.5 px-4">
+                            <div className="text-xs font-semibold text-foreground">
+                              {p.bankAccountName}
+                            </div>
+                            <span className="text-[11px] font-mono text-muted-foreground">
+                              {p.paymentMethod}
+                            </span>
+                          </TableCell>
+                        )}
+                        {isColVisible("monto") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-foreground whitespace-nowrap">
+                            {p.currency} {Number(p.amountPaid || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("equivUsd") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                            ${Number(p.equivalentUsd || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("referencia") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">
+                            {p.referenceNumber || "-"}
+                          </TableCell>
+                        )}
+                        {isColVisible("estado") && (
+                          <TableCell className="py-3.5 px-4 text-center whitespace-nowrap">
+                            <Badge
+                              variant={
+                                p.status === "CONFIRMADO"
+                                  ? "success"
+                                  : p.status === "ANULADO"
+                                    ? "destructive"
+                                    : "warning"
+                              }
+                              className="text-[11px]"
+                            >
+                              {p.status}
+                            </Badge>
+                          </TableCell>
+                        )}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+
+            {/* 4E. TABLA: TESORERÍA -> ÓRDENES DE PAGO */}
+            {reportType === "TREASURY_PAYMENTS" &&
+              treasurySubView === "ORDERS" && (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/20">
+                      {isColVisible("orden") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Orden de Pago
+                        </TableHead>
+                      )}
+                      {isColVisible("fecha") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Fecha
+                        </TableHead>
+                      )}
+                      {isColVisible("origen") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Origen
+                        </TableHead>
+                      )}
+                      {isColVisible("beneficiario") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Beneficiario
+                        </TableHead>
+                      )}
+                      {isColVisible("concepto") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Concepto
+                        </TableHead>
+                      )}
+                      {isColVisible("total") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Total Deuda
+                        </TableHead>
+                      )}
+                      {isColVisible("pagado") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Pagado
+                        </TableHead>
+                      )}
+                      {isColVisible("pendiente") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Saldo
+                        </TableHead>
+                      )}
+                      {isColVisible("estado") && (
+                        <TableHead className="py-3.5 px-4 text-center font-bold">
+                          Estado
+                        </TableHead>
+                      )}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {paginatedRows.map((po: any, idx: number) => (
+                      <TableRow
+                        key={`tpo-${po.id ?? idx}-${idx}`}
+                        className="hover:bg-muted/40"
+                      >
+                        {isColVisible("orden") && (
+                          <TableCell className="py-3.5 px-4 font-mono font-bold text-primary whitespace-nowrap">
+                            {po.orderNumber}
+                          </TableCell>
+                        )}
+                        {isColVisible("fecha") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">
+                            {po.createdAt
+                              ? new Date(po.createdAt).toLocaleDateString(
+                                  "es-VE",
+                                )
+                              : "---"}
+                          </TableCell>
+                        )}
+                        {isColVisible("origen") && (
+                          <TableCell className="py-3.5 px-4 whitespace-nowrap">
+                            <Badge
+                              variant={
+                                po.sourceType === "PURCHASE_ORDER"
+                                  ? "info"
+                                  : "purple"
+                              }
+                              className="text-[11px] mr-1"
+                            >
+                              {po.sourceType === "PURCHASE_ORDER" ? "OC" : "OS"}
+                            </Badge>
+                            <span className="font-mono text-xs text-muted-foreground">
+                              {po.sourceRef}
+                            </span>
+                          </TableCell>
+                        )}
+                        {isColVisible("beneficiario") && (
+                          <TableCell className="py-3.5 px-4 font-semibold text-foreground">
+                            {po.beneficiary}
+                          </TableCell>
+                        )}
+                        {isColVisible("concepto") && (
+                          <TableCell className="py-3.5 px-4 text-xs text-muted-foreground max-w-xs truncate">
+                            {po.concept}
+                          </TableCell>
+                        )}
+                        {isColVisible("total") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-foreground whitespace-nowrap">
+                            {po.debtCurrency}{" "}
+                            {Number(po.totalDebtAmount || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("pagado") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                            {po.debtCurrency}{" "}
+                            {Number(po.paidAmount || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("pendiente") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                            {po.debtCurrency}{" "}
+                            {Number(po.remainingBalance || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("estado") && (
+                          <TableCell className="py-3.5 px-4 text-center whitespace-nowrap">
+                            <Badge
+                              variant={
+                                po.status === "PAGADA"
+                                  ? "success"
+                                  : po.status === "APROBADA" ||
+                                      po.status === "PAGADA_PARCIALMENTE"
+                                    ? "info"
+                                    : po.status === "RECHAZADA" ||
+                                        po.status === "ANULADA"
+                                      ? "destructive"
+                                      : "warning"
+                              }
+                              className="text-[11px]"
+                            >
+                              {po.status}
+                            </Badge>
+                          </TableCell>
+                        )}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+
+            {/* 4F. TABLA: TESORERÍA -> MOVIMIENTOS BANCARIOS */}
+            {reportType === "TREASURY_PAYMENTS" &&
+              treasurySubView === "MOVEMENTS" && (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/20">
+                      {isColVisible("fecha") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Fecha
+                        </TableHead>
+                      )}
+                      {isColVisible("cuenta") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Cuenta Bancaria
+                        </TableHead>
+                      )}
+                      {isColVisible("tipo") && (
+                        <TableHead className="py-3.5 px-4 text-center font-bold">
+                          Tipo
+                        </TableHead>
+                      )}
+                      {isColVisible("referencia") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Referencia
+                        </TableHead>
+                      )}
+                      {isColVisible("descripcion") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Descripción
+                        </TableHead>
+                      )}
+                      {isColVisible("monto") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Monto
+                        </TableHead>
+                      )}
+                      {isColVisible("equivUsd") && (
+                        <TableHead className="py-3.5 px-4 text-right font-bold">
+                          Equiv. ($)
+                        </TableHead>
+                      )}
+                      {isColVisible("usuario") && (
+                        <TableHead className="py-3.5 px-4 font-bold">
+                          Usuario
+                        </TableHead>
+                      )}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {paginatedRows.map((m: any, idx: number) => (
+                      <TableRow
+                        key={`tmov-${m.id ?? idx}-${idx}`}
+                        className="hover:bg-muted/40"
+                      >
+                        {isColVisible("fecha") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">
+                            {m.movementDate
+                              ? new Date(m.movementDate).toLocaleDateString(
+                                  "es-VE",
+                                )
+                              : "---"}
+                          </TableCell>
+                        )}
+                        {isColVisible("cuenta") && (
+                          <TableCell className="py-3.5 px-4 font-semibold text-foreground whitespace-nowrap">
+                            {m.bankAccountName || m.bankName}
+                          </TableCell>
+                        )}
+                        {isColVisible("tipo") && (
+                          <TableCell className="py-3.5 px-4 text-center whitespace-nowrap">
+                            <Badge
+                              variant={
+                                m.type === "EGRESO"
+                                  ? "destructive"
+                                  : m.type === "INGRESO"
+                                    ? "success"
+                                    : "info"
+                              }
+                              className="text-[11px]"
+                            >
+                              {m.type}
+                            </Badge>
+                          </TableCell>
+                        )}
+                        {isColVisible("referencia") && (
+                          <TableCell className="py-3.5 px-4 font-mono text-xs text-primary whitespace-nowrap">
+                            {m.referenceNumber || "-"}
+                          </TableCell>
+                        )}
+                        {isColVisible("descripcion") && (
+                          <TableCell className="py-3.5 px-4 text-xs text-muted-foreground max-w-md truncate">
+                            {m.description}
+                          </TableCell>
+                        )}
+                        {isColVisible("monto") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-foreground whitespace-nowrap">
+                            {m.currency} {Number(m.amount || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("equivUsd") && (
+                          <TableCell className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                            ${Number(m.equivalentDebtAmount || 0).toFixed(2)}
+                          </TableCell>
+                        )}
+                        {isColVisible("usuario") && (
+                          <TableCell className="py-3.5 px-4 text-xs text-muted-foreground whitespace-nowrap">
+                            {m.createdBy}
                           </TableCell>
                         )}
                       </TableRow>

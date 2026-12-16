@@ -26,6 +26,7 @@ export interface CreateProductDTO {
   barcode?: string | null;
   description?: string | null;
   isTaxExempt?: boolean;
+  requiresExpiration?: boolean;
   minStockAlert?: number;
   isReagent?: boolean;
   isLabReagent?: boolean;
@@ -48,6 +49,7 @@ export interface UpdateProductDTO {
   barcode?: string | null;
   description?: string | null;
   isTaxExempt?: boolean;
+  requiresExpiration?: boolean;
   minStockAlert?: number;
   isReagent?: boolean;
   isLabReagent?: boolean;
@@ -444,6 +446,10 @@ export class ProductService {
           barcode: normalizedBarcode,
           description: data.description ? data.description.trim() : null,
           isTaxExempt: data.isTaxExempt ?? false,
+          requiresExpiration:
+            isReagent || isLabReagent
+              ? true
+              : (data.requiresExpiration ?? true),
           minStockAlert: data.minStockAlert ?? 0,
           isReagent,
           isLabReagent,
@@ -579,6 +585,14 @@ export class ProductService {
         }
       }
 
+      const nextIsReagent = isReagent !== undefined ? isReagent : existing.isReagent;
+      const nextIsLabReagent =
+        isLabReagent !== undefined ? isLabReagent : existing.isLabReagent;
+      const effectiveRequiresExpiration =
+        nextIsReagent || nextIsLabReagent
+          ? true
+          : data.requiresExpiration;
+
       await tx.product.update({
         where: { id },
         data: {
@@ -601,6 +615,9 @@ export class ProductService {
             : {}),
           ...(data.isTaxExempt !== undefined
             ? { isTaxExempt: data.isTaxExempt }
+            : {}),
+          ...(effectiveRequiresExpiration !== undefined
+            ? { requiresExpiration: effectiveRequiresExpiration }
             : {}),
           ...(data.minStockAlert !== undefined
             ? { minStockAlert: data.minStockAlert }

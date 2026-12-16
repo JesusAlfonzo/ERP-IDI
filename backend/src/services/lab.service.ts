@@ -19,6 +19,8 @@ import {
   FridgeAuditAdjustmentStatus,
   Prisma,
 } from '@prisma/client';
+import { DashboardService } from './dashboard.service.js';
+import { RealtimeService } from './realtime.service.js';
 
 export interface CreateLabUnitDTO {
   productId: bigint;
@@ -1450,6 +1452,7 @@ export class LabService {
       }
 
       let updatedUnit = null;
+      let updatedBatch = null;
 
       if (incident.labReagentUnitId && incident.labReagentUnit) {
         const unit = incident.labReagentUnit;
@@ -1497,6 +1500,81 @@ export class LabService {
             },
           });
         }
+      } else if (incident.batchId && incident.batch) {
+        // Bloqueo pesimista sobre el lote de almacén en cuarentena
+        await tx.$queryRaw`SELECT id FROM stock_batches WHERE id = ${incident.batchId} FOR UPDATE`;
+        const freshBatch = await tx.stockBatch.findUnique({
+          where: { id: incident.batchId },
+          include: { product: true, location: true },
+        });
+
+        if (freshBatch) {
+          const currentQty = new Prisma.Decimal(freshBatch.currentQuantity);
+
+          if (
+            data.resolutionStatus ===
+            QuarantineResolutionStatus.REINTEGRATED_TO_STOCK
+          ) {
+            const restoredStatus = currentQty.gt(0)
+              ? BatchStatus.DISPONIBLE
+              : BatchStatus.AGOTADO;
+
+            updatedBatch = await tx.stockBatch.update({
+              where: { id: freshBatch.id },
+              data: { status: restoredStatus },
+              include: { product: true, location: true },
+            });
+          } else if (
+            data.resolutionStatus ===
+              QuarantineResolutionStatus.WRITTEN_OFF_AS_LOSS ||
+            data.resolutionStatus ===
+              QuarantineResolutionStatus.RETURNED_TO_SUPPLIER
+          ) {
+            const nextStatus =
+              data.resolutionStatus ===
+              QuarantineResolutionStatus.WRITTEN_OFF_AS_LOSS
+                ? BatchStatus.DEFECTUOSO
+                : BatchStatus.AGOTADO;
+
+            updatedBatch = await tx.stockBatch.update({
+              where: { id: freshBatch.id },
+              data: {
+                currentQuantity: new Prisma.Decimal(0),
+                status: nextStatus,
+              },
+              include: { product: true, location: true },
+            });
+
+            if (currentQty.gt(0)) {
+              const refNumber = `MERMA-CUAR-${new Date()
+                .toISOString()
+                .slice(0, 10)
+                .replace(/-/g, '')}-${crypto
+                .randomBytes(2)
+                .toString('hex')
+                .toUpperCase()}`;
+
+              const movement = await tx.stockMovement.create({
+                data: {
+                  referenceNumber: refNumber,
+                  type: StockMovementType.DESCARTE_MERMA,
+                  productId: freshBatch.productId,
+                  notes: `Resolución de cuarentena (${data.resolutionStatus}) — Lote ${freshBatch.lotNumber}: ${data.resolutionNotes}`,
+                  createdById: data.resolvedById,
+                },
+              });
+
+              await tx.stockMovementItem.create({
+                data: {
+                  stockMovementId: movement.id,
+                  batchId: freshBatch.id,
+                  quantity: currentQty.neg(),
+                  unitCost: freshBatch.costPrice,
+                },
+              });
+            }
+          }
+        }
       }
 
       const updatedIncident = await tx.batchIncident.update({
@@ -1517,10 +1595,15 @@ export class LabService {
           },
           labArea: true,
           labReagentUnit: true,
+          batch: true,
         },
       });
 
-      return { incident: updatedIncident, unit: updatedUnit };
+      return { incident: updatedIncident, unit: updatedUnit, batch: updatedBatch };
+    }).then(async (result) => {
+      await DashboardService.invalidateCache();
+      RealtimeService.emitToAll('dashboard:refresh', { ts: Date.now() });
+      return result;
     });
   }
 

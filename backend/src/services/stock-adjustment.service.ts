@@ -13,6 +13,8 @@ import {
   type PaginationParams,
   createPaginatedResponse,
 } from '../utils/pagination.js';
+import { DashboardService } from './dashboard.service.js';
+import { RealtimeService } from './realtime.service.js';
 
 export type AdjustmentAction = 'INCREMENTO' | 'DECREMENTO';
 
@@ -102,11 +104,29 @@ export class StockAdjustmentService {
       const prefix = isWaste ? 'MERMA' : 'AJUSTE';
       const refNumber = generateMovementReference(prefix);
 
+      const itemReasons = Array.from(
+        new Set(
+          data.items
+            .map((it) => (typeof it.reason === 'string' ? it.reason.trim() : ''))
+            .filter(Boolean)
+        )
+      );
+      const baseNote = (data.notes || '').trim();
+      let composedNotes = baseNote;
+      if (itemReasons.length > 0) {
+        const joinedReasons = itemReasons.join(' | ');
+        if (!baseNote || baseNote === 'Ajuste manual de inventario') {
+          composedNotes = joinedReasons;
+        } else if (!baseNote.includes(joinedReasons)) {
+          composedNotes = `${baseNote} — ${joinedReasons}`;
+        }
+      }
+
       const movement = await tx.stockMovement.create({
         data: {
           referenceNumber: refNumber,
           type: data.type,
-          notes: data.notes,
+          notes: composedNotes || (isWaste ? 'Baja formal de almacén por descarte / merma' : 'Ajuste manual de inventario'),
           createdById: data.userId,
         },
       });
@@ -176,6 +196,16 @@ export class StockAdjustmentService {
           if (!product.isActive) {
             throw createHttpError(
               `El producto "${product.name}" está deshabilitado y no admite ingresos de nuevos lotes.`,
+              400
+            );
+          }
+
+          const mustHaveExpiration =
+            product.requiresExpiration || product.isReagent || product.isLabReagent;
+
+          if (mustHaveExpiration && !item.newBatch.expirationDate) {
+            throw createHttpError(
+              `El producto "${product.name}" es perecedero y requiere fecha de vencimiento obligatoria para ingresar un nuevo lote.`,
               400
             );
           }
@@ -338,6 +368,10 @@ export class StockAdjustmentService {
         movement,
         details: processedItems,
       };
+    }).then(async (result) => {
+      await DashboardService.invalidateCache();
+      RealtimeService.emitToAll('dashboard:refresh', { ts: Date.now() });
+      return result;
     });
   }
 
@@ -524,6 +558,10 @@ export class StockAdjustmentService {
           },
         },
       });
+    }).then(async (result) => {
+      await DashboardService.invalidateCache();
+      RealtimeService.emitToAll('dashboard:refresh', { ts: Date.now() });
+      return result;
     });
   }
 

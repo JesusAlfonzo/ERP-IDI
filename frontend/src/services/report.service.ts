@@ -7,6 +7,7 @@ export type CustomReportType =
   | "KARDEX"
   | "DEPARTMENT_CONSUMPTION"
   | "SUPPLIER_PAYMENTS"
+  | "TREASURY_PAYMENTS"
   | "PREORDERS"
   | "BATCH_EXPIRATION";
 
@@ -22,6 +23,10 @@ export interface CustomReportFilterParams {
   movementType?: string;
   status?: string;
   search?: string;
+  bankAccountId?: number;
+  paymentMethod?: string;
+  currency?: string;
+  sourceType?: "PURCHASE_ORDER" | "SERVICE_ORDER";
 }
 
 export interface CustomReportData {
@@ -40,6 +45,12 @@ export interface CustomReportData {
   supplierSummaries?: Record<string, any>[];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   userActionLogs?: Record<string, any>[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  payments?: Record<string, any>[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  paymentOrders?: Record<string, any>[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  bankMovements?: Record<string, any>[];
 }
 
 export const ReportClientService = {

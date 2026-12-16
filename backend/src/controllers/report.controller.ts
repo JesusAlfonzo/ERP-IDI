@@ -75,6 +75,15 @@ export const getCustomReport = async (
       movementType: req.query.movementType as string | undefined,
       status: req.query.status as string | undefined,
       search: req.query.search as string | undefined,
+      bankAccountId: req.query.bankAccountId
+        ? Number(req.query.bankAccountId)
+        : undefined,
+      paymentMethod: req.query.paymentMethod as string | undefined,
+      currency: req.query.currency as string | undefined,
+      sourceType: req.query.sourceType as
+        | 'PURCHASE_ORDER'
+        | 'SERVICE_ORDER'
+        | undefined,
     };
 
     const result = await ReportService.generateCustomReport(filters);

@@ -70,6 +70,104 @@ type ActiveTab =
 
 const PRODUCT_STATUS_ROLES = ["ADMINISTRADOR", "COMPRAS", "ALMACENISTA"];
 
+interface ProductBatchWithSku extends StockBatch {
+  sku: string;
+  productId: number;
+  brandName?: string | null;
+}
+
+interface ProductGroup {
+  groupKey: string;
+  name: string;
+  categoryId: number;
+  categoryName: string;
+  baseUnitAbbreviation: string;
+  baseUnitName: string;
+  baseUnitId?: number;
+  isReagent: boolean;
+  requiresExpiration: boolean;
+  isActive: boolean;
+  description?: string | null;
+  totalStock: number;
+  minStockAlert: number;
+  totalBatchesCount: number;
+  brands: string[];
+  primaryProduct: Product;
+  skus: Product[];
+  allBatches: ProductBatchWithSku[];
+}
+
+function groupProductsByProduct(list: Product[]): ProductGroup[] {
+  const map = new Map<string, ProductGroup>();
+
+  for (const p of list) {
+    const catId = Number(p.categoryId || p.category?.id || 0);
+    const normalizedName = (p.name || "").trim().toLowerCase();
+    const groupKey = `${normalizedName}::${catId}`;
+
+    const stock = Number(p.totalStock ?? 0);
+    const minAlert = Number(p.minStockAlert ?? 0);
+    const skuLabel = p.sku || `#${p.id}`;
+    const brandName = p.brand?.name || null;
+    const batchesWithSku: ProductBatchWithSku[] = (p.batches || []).map((b) => ({
+      ...b,
+      sku: skuLabel,
+      productId: p.id,
+      brandName,
+    }));
+
+    const existing = map.get(groupKey);
+    if (!existing) {
+      map.set(groupKey, {
+        groupKey,
+        name: p.name,
+        categoryId: catId,
+        categoryName: p.category?.name || "Sin categoría",
+        baseUnitAbbreviation:
+          p.baseUnit?.abbreviation || p.baseUnit?.name || "UND",
+        baseUnitName: p.baseUnit?.name || "Unidad",
+        baseUnitId: p.baseUnitId || p.baseUnit?.id,
+        isReagent: Boolean(p.isReagent || p.isLabReagent),
+        requiresExpiration:
+          Boolean(p.isReagent || p.isLabReagent) ||
+          p.requiresExpiration !== false,
+        isActive: p.isActive !== false,
+        description: p.description,
+        totalStock: stock,
+        minStockAlert: minAlert,
+        totalBatchesCount: batchesWithSku.length,
+        brands: brandName ? [brandName] : [],
+        primaryProduct: p,
+        skus: [p],
+        allBatches: batchesWithSku,
+      });
+    } else {
+      existing.totalStock += stock;
+      existing.minStockAlert += minAlert;
+      existing.totalBatchesCount += batchesWithSku.length;
+      if (p.isReagent || p.isLabReagent) existing.isReagent = true;
+      if (
+        Boolean(p.isReagent || p.isLabReagent) ||
+        p.requiresExpiration !== false
+      ) {
+        existing.requiresExpiration = true;
+      }
+      if (!existing.description && p.description) {
+        existing.description = p.description;
+      }
+      if (brandName && !existing.brands.includes(brandName)) {
+        existing.brands.push(brandName);
+      }
+      existing.skus.push(p);
+      existing.allBatches.push(...batchesWithSku);
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, "es")
+  );
+}
+
 function ProductsPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -91,9 +189,12 @@ function ProductsPageContent() {
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
 
-  // Slide-Over Drawer (Nivel 2: Ficha Técnica y Lotes)
-  const [selectedProductForDetail, setSelectedProductForDetail] =
-    useState<Product | null>(null);
+  // Slide-Over Drawer (Nivel 2: Ficha Unificada de Producto -> SKUs y Lotes)
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
+  const [selectedGroupTab, setSelectedGroupTab] = useState<"skus" | "lotes">(
+    "skus"
+  );
+  const [drawerSkuFilter, setDrawerSkuFilter] = useState<string>("ALL");
   const [isDetailOpen, setIsDetailOpen] = useState(false);
 
   // Modal de Confirmación de Deshabilitar / Reactivar
@@ -139,7 +240,7 @@ function ProductsPageContent() {
     };
   }, [router, loadData]);
 
-  // Separación de activos vs deshabilitados para mantener KPIs y alertas limpios
+  // Separación de activos vs deshabilitados y agrupación por Producto (con todos sus SKUs y lotes)
   const activeProducts = useMemo(
     () => products.filter((p) => p.isActive !== false),
     [products]
@@ -149,42 +250,51 @@ function ProductsPageContent() {
     [products]
   );
 
-  // Métricas rápidas para KPIs y Tabs (solo insumos activos)
-  const totalActiveProducts = activeProducts.length;
-  const inactiveCount = inactiveProducts.length;
+  const groupedActiveProducts = useMemo(
+    () => groupProductsByProduct(activeProducts),
+    [activeProducts]
+  );
+  const groupedInactiveProducts = useMemo(
+    () => groupProductsByProduct(inactiveProducts),
+    [inactiveProducts]
+  );
+
+  // Métricas rápidas para KPIs y Tabs (por producto consolidado)
+  const totalActiveProducts = groupedActiveProducts.length;
+  const inactiveCount = groupedInactiveProducts.length;
   const availableCount = useMemo(
     () =>
-      activeProducts.filter(
-        (p) => Number(p.totalStock ?? 0) > Number(p.minStockAlert ?? 0)
+      groupedActiveProducts.filter(
+        (g) => g.totalStock > g.minStockAlert
       ).length,
-    [activeProducts]
+    [groupedActiveProducts]
   );
   const lowStockCount = useMemo(
     () =>
-      activeProducts.filter(
-        (p) =>
-          Number(p.totalStock ?? 0) > 0 &&
-          Number(p.totalStock ?? 0) <= Number(p.minStockAlert ?? 0)
+      groupedActiveProducts.filter(
+        (g) => g.totalStock > 0 && g.totalStock <= g.minStockAlert
       ).length,
-    [activeProducts]
+    [groupedActiveProducts]
   );
   const depletedCount = useMemo(
-    () => activeProducts.filter((p) => Number(p.totalStock ?? 0) <= 0).length,
-    [activeProducts]
+    () => groupedActiveProducts.filter((g) => g.totalStock <= 0).length,
+    [groupedActiveProducts]
   );
   const reagentsCount = useMemo(
-    () => activeProducts.filter((p) => Boolean(p.isReagent)).length,
-    [activeProducts]
+    () => groupedActiveProducts.filter((g) => g.isReagent).length,
+    [groupedActiveProducts]
   );
 
-  // Filtrado reactivo en memoria (0ms lag)
+  // Filtrado reactivo en memoria (0ms lag) sobre productos agrupados
   const filteredProducts = useMemo(() => {
     const baseList =
-      activeTab === "deshabilitados" ? inactiveProducts : activeProducts;
+      activeTab === "deshabilitados"
+        ? groupedInactiveProducts
+        : groupedActiveProducts;
 
-    return baseList.filter((p) => {
-      const total = Number(p.totalStock ?? 0);
-      const minAlert = Number(p.minStockAlert ?? 0);
+    return baseList.filter((g) => {
+      const total = g.totalStock;
+      const minAlert = g.minStockAlert;
 
       // Filtro directo desde notificación (?lowStockOnly=true)
       if (lowStockCriticalOnly && activeTab !== "deshabilitados") {
@@ -196,35 +306,66 @@ function ProductsPageContent() {
       if (activeTab === "bajo_stock" && !(total > 0 && total <= minAlert))
         return false;
       if (activeTab === "agotados" && !(total <= 0)) return false;
-      if (activeTab === "reactivos" && !p.isReagent) return false;
+      if (activeTab === "reactivos" && !g.isReagent) return false;
 
       // Categoría
-      if (
-        categoryFilter &&
-        String(p.categoryId || p.category?.id) !== categoryFilter
-      ) {
+      if (categoryFilter && String(g.categoryId) !== categoryFilter) {
         return false;
       }
 
-      // Buscador
+      // Buscador (nombre, descripción, marca, cualquier SKU, código de barras o lote)
       if (search.trim()) {
         const q = search.toLowerCase().trim();
-        const nameMatch = (p.name || "").toLowerCase().includes(q);
-        const skuMatch = (p.sku || "").toLowerCase().includes(q);
-        const barMatch = (p.barcode || "").toLowerCase().includes(q);
-        const descMatch = (p.description || "").toLowerCase().includes(q);
-        if (!nameMatch && !skuMatch && !barMatch && !descMatch) return false;
+        const nameMatch = g.name.toLowerCase().includes(q);
+        const descMatch = (g.description || "").toLowerCase().includes(q);
+        const brandMatch = g.brands.some((b) => b.toLowerCase().includes(q));
+        const skuOrBarMatch = g.skus.some(
+          (s) =>
+            (s.sku || "").toLowerCase().includes(q) ||
+            (s.barcode || "").toLowerCase().includes(q)
+        );
+        const lotMatch = g.allBatches.some((b) =>
+          (b.lotNumber || "").toLowerCase().includes(q)
+        );
+        if (
+          !nameMatch &&
+          !descMatch &&
+          !brandMatch &&
+          !skuOrBarMatch &&
+          !lotMatch
+        ) {
+          return false;
+        }
       }
 
       return true;
     });
   }, [
-    activeProducts,
-    inactiveProducts,
+    groupedActiveProducts,
+    groupedInactiveProducts,
     activeTab,
     lowStockCriticalOnly,
     categoryFilter,
     search,
+  ]);
+
+  const selectedProductGroup = useMemo(() => {
+    if (!selectedGroupKey) return null;
+    const pool =
+      activeTab === "deshabilitados"
+        ? groupedInactiveProducts
+        : groupedActiveProducts;
+    return (
+      pool.find((g) => g.groupKey === selectedGroupKey) ||
+      groupedActiveProducts.find((g) => g.groupKey === selectedGroupKey) ||
+      groupedInactiveProducts.find((g) => g.groupKey === selectedGroupKey) ||
+      null
+    );
+  }, [
+    selectedGroupKey,
+    activeTab,
+    groupedActiveProducts,
+    groupedInactiveProducts,
   ]);
 
   const pagination = usePagination(filteredProducts, { initialPageSize: 10 });
@@ -267,12 +408,6 @@ function ProductsPageContent() {
             ? { ...item, isActive: nextIsActive }
             : item
         )
-      );
-
-      setSelectedProductForDetail((prev) =>
-        prev && String(prev.id) === String(statusTargetProduct.id)
-          ? { ...prev, isActive: nextIsActive }
-          : prev
       );
 
       toast.success(
@@ -367,8 +502,10 @@ function ProductsPageContent() {
     }
   };
 
-  const handleOpenDetail = (product: Product) => {
-    setSelectedProductForDetail(product);
+  const handleOpenDetail = (group: ProductGroup) => {
+    setSelectedGroupKey(group.groupKey);
+    setSelectedGroupTab("skus");
+    setDrawerSkuFilter("ALL");
     setIsDetailOpen(true);
   };
 
@@ -700,15 +837,14 @@ function ProductsPageContent() {
           <Table>
             <TableHeader className="bg-muted/40 text-[11px] uppercase tracking-wider">
               <TableRow>
-                <TableHead className="w-32 py-3 px-4 font-semibold">SKU</TableHead>
-                <TableHead className="min-w-[260px] py-3 px-4 font-semibold">
-                  Insumo / Reactivo
+                <TableHead className="min-w-[280px] py-3 px-4 font-semibold">
+                  Producto / Insumo
                 </TableHead>
                 <TableHead className="w-40 py-3 px-4 font-semibold">
                   Categoría
                 </TableHead>
-                <TableHead className="w-24 py-3 px-4 text-center font-semibold">
-                  Unidad
+                <TableHead className="w-28 py-3 px-4 text-center font-semibold">
+                  SKUs / Pres.
                 </TableHead>
                 <TableHead className="w-36 py-3 px-4 text-right font-semibold">
                   Stock Total
@@ -719,7 +855,7 @@ function ProductsPageContent() {
                 <TableHead className="w-32 py-3 px-4 text-center font-semibold">
                   Estado
                 </TableHead>
-                <TableHead className="w-32 py-3 px-4 text-right font-semibold">
+                <TableHead className="w-36 py-3 px-4 text-right font-semibold">
                   Acciones
                 </TableHead>
               </TableRow>
@@ -728,7 +864,7 @@ function ProductsPageContent() {
               {loading ? (
                 <TableRow>
                   <TableCell
-                    colSpan={8}
+                    colSpan={7}
                     className="py-12 text-center text-muted-foreground text-xs"
                   >
                     <RefreshCw className="w-6 h-6 animate-spin mx-auto text-primary mb-2" />
@@ -738,49 +874,39 @@ function ProductsPageContent() {
               ) : filteredProducts.length === 0 ? (
                 <TableRow>
                   <TableCell
-                    colSpan={8}
+                    colSpan={7}
                     className="py-12 text-center text-muted-foreground text-xs"
                   >
                     <Package className="w-8 h-8 text-muted-foreground/60 mx-auto mb-2" />
                     {hasActiveFilters
-                      ? "No se encontraron insumos que coincidan con los filtros aplicados."
-                      : "No hay insumos registrados en esta categoría."}
+                      ? "No se encontraron productos que coincidan con los filtros aplicados."
+                      : "No hay productos registrados en esta categoría."}
                   </TableCell>
                 </TableRow>
               ) : (
-                pagination.paginatedItems.map((p, index) => {
-                  const totalStock = Number(p.totalStock ?? 0);
-                  const minAlert = Number(p.minStockAlert ?? 0);
-                  const isProductActive = p.isActive !== false;
+                pagination.paginatedItems.map((g, index) => {
                   const badge = getStockBadge(
-                    totalStock,
-                    minAlert,
-                    isProductActive
+                    g.totalStock,
+                    g.minStockAlert,
+                    g.isActive
                   );
-                  const unitAbbr =
-                    p.baseUnit?.abbreviation || p.baseUnit?.name || "UND";
-                  const batchesCount = p.batches?.length ?? 0;
 
                   return (
                     <TableRow
-                      key={`${p.id}-${index}`}
+                      key={`${g.groupKey}-${index}`}
+                      onClick={() => handleOpenDetail(g)}
                       className={cn(
-                        "hover:bg-muted/40 transition-colors",
-                        !isProductActive && "opacity-75 bg-muted/20"
+                        "hover:bg-muted/40 transition-colors cursor-pointer",
+                        !g.isActive && "opacity-75 bg-muted/20"
                       )}
                     >
-                      {/* SKU */}
-                      <TableCell className="py-3 px-4 font-mono font-bold text-xs text-foreground whitespace-nowrap">
-                        {p.sku || `#${p.id}`}
-                      </TableCell>
-
-                      {/* Insumo */}
-                      <TableCell className="py-3 px-4 max-w-xs sm:max-w-sm">
-                        <div className="flex items-center gap-2">
+                      {/* Producto */}
+                      <TableCell className="py-3 px-4 max-w-xs sm:max-w-md">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-semibold text-xs text-foreground">
-                            {p.name}
+                            {g.name}
                           </span>
-                          {p.isReagent && (
+                          {g.isReagent && (
                             <Badge
                               variant="purple"
                               className="text-[10px] gap-1 shrink-0 py-0 px-1.5"
@@ -789,32 +915,46 @@ function ProductsPageContent() {
                               Reactivo
                             </Badge>
                           )}
+                          {!g.requiresExpiration && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] shrink-0 py-0 px-1.5 text-muted-foreground"
+                            >
+                              No perecedero
+                            </Badge>
+                          )}
                         </div>
-                        {p.description && (
-                          <div className="text-[11px] text-muted-foreground truncate mt-0.5">
-                            {p.description}
-                          </div>
-                        )}
+                        <div className="text-[11px] text-muted-foreground truncate mt-0.5">
+                          {g.brands.length > 0
+                            ? `Marcas: ${g.brands.join(", ")}`
+                            : g.description || "Sin marca especificada"}
+                        </div>
                       </TableCell>
 
                       {/* Categoría */}
                       <TableCell className="py-3 px-4 text-xs text-muted-foreground">
                         <span className="inline-flex items-center gap-1.5">
                           <Layers className="w-3.5 h-3.5 text-muted-foreground/70 shrink-0" />
-                          <span>{p.category?.name || "Sin categoría"}</span>
+                          <span>{g.categoryName}</span>
                         </span>
                       </TableCell>
 
-                      {/* Unidad Base */}
-                      <TableCell className="py-3 px-4 text-center font-semibold text-xs text-foreground">
-                        {unitAbbr}
+                      {/* SKUs / Presentaciones */}
+                      <TableCell className="py-3 px-4 text-center">
+                        <Badge
+                          variant="indigo"
+                          className="font-mono text-[10px]"
+                        >
+                          {g.skus.length}{" "}
+                          {g.skus.length === 1 ? "SKU" : "SKUs"}
+                        </Badge>
                       </TableCell>
 
-                      {/* Stock Físico Total */}
+                      {/* Stock Físico Total Consolidado */}
                       <TableCell className="py-3 px-4 text-right font-mono font-bold text-xs text-foreground">
-                        {totalStock}{" "}
+                        {g.totalStock}{" "}
                         <span className="text-[10px] font-normal text-muted-foreground font-sans">
-                          {unitAbbr}
+                          {g.baseUnitAbbreviation}
                         </span>
                       </TableCell>
 
@@ -824,7 +964,8 @@ function ProductsPageContent() {
                           variant="outline"
                           className="font-mono text-[10px] bg-muted/30"
                         >
-                          {batchesCount} {batchesCount === 1 ? "lote" : "lotes"}
+                          {g.totalBatchesCount}{" "}
+                          {g.totalBatchesCount === 1 ? "lote" : "lotes"}
                         </Badge>
                       </TableCell>
 
@@ -832,63 +973,47 @@ function ProductsPageContent() {
                       <TableCell className="py-3 px-4 text-center">
                         <Badge
                           variant="outline"
-                          className={cn("text-[11px] font-semibold py-0.5", badge.className)}
+                          className={cn(
+                            "text-[11px] font-semibold py-0.5",
+                            badge.className
+                          )}
                         >
                           {badge.label}
                         </Badge>
                       </TableCell>
 
                       {/* Acciones */}
-                      <TableCell className="py-3 px-4 text-right whitespace-nowrap">
+                      <TableCell
+                        className="py-3 px-4 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <div className="inline-flex items-center gap-1">
                           <Button
                             variant="outline"
                             size="sm"
-                            onClick={() => handleOpenDetail(p)}
+                            onClick={() => handleOpenDetail(g)}
                             className="h-7 text-xs font-semibold gap-1.5 bg-indigo-50/80 hover:bg-indigo-100 dark:bg-indigo-950/30 dark:hover:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/50 cursor-pointer shadow-2xs"
-                            title="Ver Ficha y Lotes Físicos"
+                            title="Ver ficha consolidada: todos sus SKUs y lotes"
                           >
                             <Boxes className="w-3.5 h-3.5" />
-                            <span>Ver Lotes</span>
+                            <span>Ver Ficha</span>
                           </Button>
 
-                          <Button
-                            asChild
-                            variant="ghost"
-                            size="icon-sm"
-                            className="h-7 w-7 text-muted-foreground hover:text-foreground cursor-pointer"
-                            title="Ir a página técnica del insumo"
-                          >
-                            <Link href={`/inventory/products/${p.id}`}>
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </Link>
-                          </Button>
-
-                          {canManageStatus &&
-                            (isProductActive ? (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                onClick={() => setStatusTargetProduct(p)}
-                                className="h-7 w-7 text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10 cursor-pointer"
-                                title="Deshabilitar insumo"
+                          {g.skus.length === 1 && (
+                            <Button
+                              asChild
+                              variant="ghost"
+                              size="icon-sm"
+                              className="h-7 w-7 text-muted-foreground hover:text-foreground cursor-pointer"
+                              title="Ir a página técnica del insumo"
+                            >
+                              <Link
+                                href={`/inventory/products/${g.primaryProduct.id}`}
                               >
-                                <Ban className="w-3.5 h-3.5" />
-                              </Button>
-                            ) : (
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={() => setStatusTargetProduct(p)}
-                                className="h-7 text-xs font-semibold gap-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 cursor-pointer shadow-2xs"
-                                title="Reactivar insumo"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                <span>Reactivar</span>
-                              </Button>
-                            ))}
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </Link>
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -913,106 +1038,69 @@ function ProductsPageContent() {
       </Card>
 
       {/* ========================================================
-          NIVEL 2: FICHA DETALLADA / LOTES (DRAWER SLIDE-OVER)
+          NIVEL 2: FICHA UNIFICADA DE PRODUCTO (SKUs + LOTES)
          ======================================================== */}
-      {isDetailOpen && selectedProductForDetail && (
+      {isDetailOpen && selectedProductGroup && (
         <div className="fixed inset-0 z-50 overflow-hidden bg-black/60 backdrop-blur-xs flex justify-end">
-          <div className="w-full max-w-3xl bg-background border-l border-border h-full shadow-2xl flex flex-col overflow-y-auto animate-in slide-in-from-right duration-200">
+          <div className="w-full max-w-4xl bg-background border-l border-border h-full shadow-2xl flex flex-col overflow-y-auto animate-in slide-in-from-right duration-200">
             {/* Header del Drawer */}
             <div className="p-5 border-b border-border bg-muted/30 flex items-start justify-between gap-4 sticky top-0 z-10 backdrop-blur-xs">
               <div className="space-y-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <Badge variant="indigo" className="font-mono text-xs font-bold">
-                    {selectedProductForDetail.sku ||
-                      `#${selectedProductForDetail.id}`}
+                    {selectedProductGroup.skus.length}{" "}
+                    {selectedProductGroup.skus.length === 1
+                      ? "SKU / Presentación"
+                      : "SKUs / Presentaciones"}
                   </Badge>
-                  {selectedProductForDetail.isReagent ? (
+                  <Badge variant="outline" className="text-xs">
+                    {selectedProductGroup.categoryName}
+                  </Badge>
+                  {selectedProductGroup.isReagent ? (
                     <Badge variant="purple" className="gap-1 text-xs">
                       <FlaskConical className="w-3 h-3" /> Reactivo Clínico
+                    </Badge>
+                  ) : !selectedProductGroup.requiresExpiration ? (
+                    <Badge variant="outline" className="text-xs text-muted-foreground">
+                      No perecedero
                     </Badge>
                   ) : (
                     <Badge
                       variant="outline"
                       className="border-border/60 bg-muted/20 text-muted-foreground text-xs"
                     >
-                      Insumo General
-                    </Badge>
-                  )}
-                  {selectedProductForDetail.isActive === false && (
-                    <Badge
-                      variant="outline"
-                      className="bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-500/30 gap-1 text-xs"
-                    >
-                      <Ban className="w-3 h-3" /> Deshabilitado
+                      Insumo Perecedero
                     </Badge>
                   )}
                 </div>
                 <h2 className="text-lg font-bold text-foreground leading-tight truncate">
-                  {selectedProductForDetail.name}
+                  {selectedProductGroup.name}
                 </h2>
                 <p className="text-xs text-muted-foreground">
-                  Ficha de existencias físicas y auditoría de lotes
+                  Ficha consolidada del producto con todos sus SKUs, presentaciones y lotes físicos
                 </p>
               </div>
 
               <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
-                {canManageStatus && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() =>
-                      setStatusTargetProduct(selectedProductForDetail)
-                    }
-                    className={cn(
-                      "gap-1.5 text-xs font-semibold shadow-2xs cursor-pointer",
-                      selectedProductForDetail.isActive === false
-                        ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/30"
-                        : "hover:text-rose-600 hover:border-rose-500/40 hover:bg-rose-500/10"
-                    )}
-                  >
-                    {selectedProductForDetail.isActive === false ? (
-                      <>
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Reactivar</span>
-                      </>
-                    ) : (
-                      <>
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>Deshabilitar</span>
-                      </>
-                    )}
-                  </Button>
-                )}
-
-                {(selectedProductForDetail.isActive !== false ||
-                  Number(selectedProductForDetail.totalStock ?? 0) > 0) && (
-                  <Button
-                    asChild
-                    variant="outline"
-                    size="sm"
-                    className="gap-1.5 text-xs font-semibold shadow-2xs"
-                  >
-                    <Link
-                      href={`/inventory/adjustments/new?productId=${selectedProductForDetail.id}`}
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5 text-primary" />
-                      <span>Ajustar Stock</span>
-                    </Link>
-                  </Button>
-                )}
-
                 <Button
                   asChild
                   variant="outline"
                   size="sm"
-                  className="gap-1 text-xs"
+                  className="gap-1.5 text-xs font-semibold shadow-2xs"
                 >
                   <Link
-                    href={`/inventory/products/${selectedProductForDetail.id}`}
+                    href={`/inventory/products/new?name=${encodeURIComponent(
+                      selectedProductGroup.name
+                    )}&categoryId=${selectedProductGroup.categoryId}${
+                      selectedProductGroup.baseUnitId
+                        ? `&baseUnitId=${selectedProductGroup.baseUnitId}`
+                        : ""
+                    }&requiresExpiration=${String(
+                      selectedProductGroup.requiresExpiration
+                    )}`}
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Página Completa</span>
+                    <Plus className="w-3.5 h-3.5 text-primary" />
+                    <span>Agregar SKU</span>
                   </Link>
                 </Button>
 
@@ -1029,42 +1117,39 @@ function ProductsPageContent() {
             </div>
 
             {/* Contenido del Drawer */}
-            <div className="p-6 space-y-6 flex-1 text-xs">
-              {/* Tarjetas de Métricas Rápidas */}
+            <div className="p-6 space-y-5 flex-1 text-xs">
+              {/* Tarjetas de Métricas Consolidadas */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <Card className="p-3.5 shadow-2xs border-border space-y-1">
                   <span className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider block">
-                    Stock Físico
+                    Stock Consolidado
                   </span>
                   <span className="text-xl font-bold font-mono text-foreground block">
-                    {Number(selectedProductForDetail.totalStock ?? 0)}{" "}
+                    {selectedProductGroup.totalStock}{" "}
                     <span className="text-xs font-sans text-muted-foreground font-normal">
-                      {selectedProductForDetail.baseUnit?.abbreviation}
+                      {selectedProductGroup.baseUnitAbbreviation}
                     </span>
                   </span>
                 </Card>
 
                 <Card className="p-3.5 shadow-2xs border-border space-y-1">
                   <span className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider block">
-                    Estado Actual
+                    Estado Global
                   </span>
                   <div>
                     {(() => {
-                      const total = Number(
-                        selectedProductForDetail.totalStock ?? 0
-                      );
-                      const minAlert = Number(
-                        selectedProductForDetail.minStockAlert ?? 0
-                      );
                       const b = getStockBadge(
-                        total,
-                        minAlert,
-                        selectedProductForDetail.isActive !== false
+                        selectedProductGroup.totalStock,
+                        selectedProductGroup.minStockAlert,
+                        selectedProductGroup.isActive
                       );
                       return (
                         <Badge
                           variant="outline"
-                          className={cn("text-xs font-semibold py-0.5", b.className)}
+                          className={cn(
+                            "text-xs font-semibold py-0.5",
+                            b.className
+                          )}
                         >
                           {b.label}
                         </Badge>
@@ -1075,212 +1160,327 @@ function ProductsPageContent() {
 
                 <Card className="p-3.5 shadow-2xs border-border space-y-1">
                   <span className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider block">
-                    Stock Mínimo
+                    SKUs / Presentaciones
                   </span>
-                  <span className="text-xl font-bold font-mono text-foreground block">
-                    {selectedProductForDetail.minStockAlert ?? 0}{" "}
-                    <span className="text-xs font-sans text-muted-foreground font-normal">
-                      {selectedProductForDetail.baseUnit?.abbreviation}
-                    </span>
+                  <span className="text-xl font-bold font-mono text-indigo-600 dark:text-indigo-400 block">
+                    {selectedProductGroup.skus.length}
                   </span>
                 </Card>
 
                 <Card className="p-3.5 shadow-2xs border-border space-y-1">
                   <span className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wider block">
-                    Lotes Activos
+                    Lotes Totales
                   </span>
                   <span className="text-xl font-bold font-mono text-primary block">
-                    {selectedProductForDetail.batches?.length ?? 0}
+                    {selectedProductGroup.totalBatchesCount}
                   </span>
                 </Card>
               </div>
 
-              {/* Ficha Maestra: Parámetros Técnicos */}
-              <Card className="p-4 space-y-3 shadow-2xs border-border">
-                <CardTitle className="text-xs font-bold text-foreground uppercase tracking-wider flex items-center gap-2 border-b border-border pb-2">
-                  <Layers className="w-4 h-4 text-primary" />
-                  <span>Especificaciones del Insumo</span>
-                </CardTitle>
+              {/* Selector de Pestañas dentro de la Ficha */}
+              <div className="flex items-center gap-2 border-b border-border pb-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedGroupTab === "skus" ? "default" : "ghost"}
+                  onClick={() => setSelectedGroupTab("skus")}
+                  className="h-8 text-xs gap-1.5 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>
+                    SKUs / Presentaciones ({selectedProductGroup.skus.length})
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedGroupTab === "lotes" ? "default" : "ghost"}
+                  onClick={() => setSelectedGroupTab("lotes")}
+                  className="h-8 text-xs gap-1.5 cursor-pointer"
+                >
+                  <Boxes className="w-3.5 h-3.5" />
+                  <span>
+                    Todos los Lotes ({selectedProductGroup.totalBatchesCount})
+                  </span>
+                </Button>
+              </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-xs">
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">Categoría:</span>
-                    <span className="font-semibold text-foreground">
-                      {selectedProductForDetail.category?.name ||
-                        "Sin categoría"}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">
-                      Marca Comercial:
-                    </span>
-                    <span className="font-semibold text-foreground">
-                      {selectedProductForDetail.brand?.name || "Genérico"}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">
-                      Unidad de Consumo:
-                    </span>
-                    <span className="font-semibold text-foreground">
-                      {selectedProductForDetail.baseUnit?.name} (
-                      {selectedProductForDetail.baseUnit?.abbreviation})
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">
-                      Empaque de Compra:
-                    </span>
-                    <span className="font-semibold text-foreground">
-                      {selectedProductForDetail.purchaseUnit &&
-                      (selectedProductForDetail.purchaseUnitId ||
-                        selectedProductForDetail.purchaseUnit?.id) !==
-                        (selectedProductForDetail.baseUnitId ||
-                          selectedProductForDetail.baseUnit?.id)
-                        ? `${selectedProductForDetail.purchaseUnit.name} (${selectedProductForDetail.purchaseUnit.abbreviation})`
-                        : "Sin empaque secundario (1:1)"}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">
-                      Código de Barras / Ref:
-                    </span>
-                    <span className="font-mono text-foreground font-semibold">
-                      {selectedProductForDetail.barcode || "No asignado"}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-border/50">
-                    <span className="text-muted-foreground">
-                      Régimen Fiscal:
-                    </span>
-                    <span className="font-semibold text-foreground">
-                      {selectedProductForDetail.isTaxExempt
-                        ? "Exento de IVA"
-                        : "Gravable con IVA"}
-                    </span>
-                  </div>
-
-                  {selectedProductForDetail.description && (
-                    <div className="sm:col-span-2 pt-1">
-                      <span className="text-muted-foreground block mb-1 font-semibold">
-                        Descripción Técnica:
-                      </span>
-                      <p className="p-3 bg-muted/30 rounded-lg text-foreground leading-relaxed border border-border">
-                        {selectedProductForDetail.description}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </Card>
-
-              {/* Sub-tabla: Lotes Físicos */}
-              <Card className="overflow-hidden shadow-2xs border-border">
-                <div className="p-4 border-b border-border bg-muted/30 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Boxes className="w-4 h-4 text-primary" />
-                    <CardTitle className="text-xs font-bold text-foreground uppercase tracking-wider">
-                      Lotes Físicos en Existencia
-                    </CardTitle>
-                  </div>
-                  <Badge variant="outline" className="font-mono text-xs bg-muted">
-                    {selectedProductForDetail.batches?.length ?? 0} lote(s)
-                  </Badge>
-                </div>
-
-                {!selectedProductForDetail.batches ||
-                selectedProductForDetail.batches.length === 0 ? (
-                  <div className="py-12 text-center text-muted-foreground space-y-2">
-                    <Boxes className="w-8 h-8 mx-auto stroke-[1.5] text-muted-foreground/60" />
-                    <p className="text-xs font-medium">
-                      No hay lotes físicos registrados para este insumo.
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Los lotes se crean automáticamente al recibir órdenes de compra o registrar entradas de inventario.
-                    </p>
-                  </div>
-                ) : (
+              {/* TAB 1: TODOS LOS SKUs / PRESENTACIONES */}
+              {selectedGroupTab === "skus" && (
+                <Card className="overflow-hidden shadow-2xs border-border">
                   <Table>
                     <TableHeader className="bg-muted/40 text-[11px] uppercase tracking-wider">
                       <TableRow>
                         <TableHead className="py-2.5 px-3 font-semibold">
-                          N° de Lote
+                          SKU / Cód. Barras
                         </TableHead>
                         <TableHead className="py-2.5 px-3 font-semibold">
-                          Vencimiento
-                        </TableHead>
-                        <TableHead className="py-2.5 px-3 font-semibold">
-                          Ubicación
-                        </TableHead>
-                        <TableHead className="py-2.5 px-3 text-center font-semibold">
-                          Estado
+                          Marca & Empaque
                         </TableHead>
                         <TableHead className="py-2.5 px-3 text-right font-semibold">
-                          Saldo
+                          Stock
+                        </TableHead>
+                        <TableHead className="py-2.5 px-3 text-center font-semibold">
+                          Lotes
+                        </TableHead>
+                        <TableHead className="py-2.5 px-3 text-right font-semibold">
+                          Acciones
                         </TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {selectedProductForDetail.batches.map(
-                        (batch: StockBatch, index: number) => {
-                          const variant = getBatchStatusVariant(batch.status);
-                          return (
-                            <TableRow
-                              key={`${batch.id ?? "batch"}-${index}`}
-                              className="hover:bg-muted/40 transition-colors"
-                            >
-                              {/* N° Lote */}
-                              <TableCell className="py-2.5 px-3 font-mono font-bold text-xs text-amber-700 dark:text-amber-400">
-                                #{batch.lotNumber}
-                              </TableCell>
+                      {selectedProductGroup.skus.map((skuItem) => {
+                        const skuStock = Number(skuItem.totalStock ?? 0);
+                        const skuBatches = skuItem.batches?.length ?? 0;
+                        const skuUnit =
+                          skuItem.baseUnit?.abbreviation ||
+                          selectedProductGroup.baseUnitAbbreviation;
+                        const hasPack =
+                          skuItem.purchaseUnit &&
+                          (skuItem.purchaseUnitId || skuItem.purchaseUnit.id) !==
+                            (skuItem.baseUnitId || skuItem.baseUnit?.id);
 
-                              {/* Vencimiento */}
-                              <TableCell className="py-2.5 px-3 text-muted-foreground whitespace-nowrap text-xs">
-                                <span className="inline-flex items-center gap-1 font-mono">
-                                  <Calendar className="w-3 h-3 text-muted-foreground/70" />
-                                  {formatExpirationDate(batch.expirationDate)}
-                                </span>
-                              </TableCell>
-
-                              {/* Ubicación Física */}
-                              <TableCell className="py-2.5 px-3 text-foreground text-xs">
-                                <span className="inline-flex items-center gap-1">
-                                  <MapPin className="w-3 h-3 text-muted-foreground/70 shrink-0" />
-                                  <span>
-                                    {batch.location?.name || "Sin asignar"}
-                                  </span>
-                                </span>
-                              </TableCell>
-
-                              {/* Estado */}
-                              <TableCell className="py-2.5 px-3 text-center whitespace-nowrap">
-                                <Badge variant={variant} className="text-[10px]">
-                                  {batch.status}
-                                </Badge>
-                              </TableCell>
-
-                              {/* Cantidad */}
-                              <TableCell className="py-2.5 px-3 text-right font-mono font-bold text-xs text-foreground">
-                                {Number(batch.currentQuantity)}{" "}
-                                <span className="text-[10px] font-normal text-muted-foreground font-sans">
-                                  {
-                                    selectedProductForDetail.baseUnit
-                                      ?.abbreviation
-                                  }
-                                </span>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        }
-                      )}
+                        return (
+                          <TableRow
+                            key={skuItem.id}
+                            className="hover:bg-muted/40 transition-colors"
+                          >
+                            <TableCell className="py-2.5 px-3">
+                              <div className="font-mono font-bold text-xs text-foreground">
+                                {skuItem.sku || `#${skuItem.id}`}
+                              </div>
+                              {skuItem.barcode && (
+                                <div className="text-[10px] font-mono text-muted-foreground">
+                                  CB: {skuItem.barcode}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="py-2.5 px-3">
+                              <div className="font-semibold text-xs text-foreground">
+                                {skuItem.brand?.name || "Genérico"}
+                              </div>
+                              <div className="text-[10px] text-muted-foreground">
+                                {hasPack
+                                  ? `${skuItem.purchaseUnit?.name} (${
+                                      skuItem.conversionFactor ?? 1
+                                    } ${skuUnit})`
+                                  : `Unidad base: ${skuUnit}`}
+                              </div>
+                            </TableCell>
+                            <TableCell className="py-2.5 px-3 text-right font-mono font-bold text-xs text-foreground">
+                              {skuStock}{" "}
+                              <span className="text-[10px] font-normal text-muted-foreground font-sans">
+                                {skuUnit}
+                              </span>
+                            </TableCell>
+                            <TableCell className="py-2.5 px-3 text-center">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  setDrawerSkuFilter(
+                                    skuItem.sku || `#${skuItem.id}`
+                                  );
+                                  setSelectedGroupTab("lotes");
+                                }}
+                                className="h-6 px-2 text-[10px] font-mono cursor-pointer"
+                              >
+                                {skuBatches}{" "}
+                                {skuBatches === 1 ? "lote" : "lotes"}
+                              </Button>
+                            </TableCell>
+                            <TableCell className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                {(skuItem.isActive !== false || skuStock > 0) && (
+                                  <Button
+                                    asChild
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 text-[11px] gap-1"
+                                    title="Ajustar o registrar merma en este SKU"
+                                  >
+                                    <Link
+                                      href={`/inventory/adjustments/new?productId=${skuItem.id}`}
+                                    >
+                                      <SlidersHorizontal className="w-3 h-3 text-primary" />
+                                      <span>Ajustar</span>
+                                    </Link>
+                                  </Button>
+                                )}
+                                <Button
+                                  asChild
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                                  title="Editar / ver detalle completo del SKU"
+                                >
+                                  <Link href={`/inventory/products/${skuItem.id}`}>
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </Link>
+                                </Button>
+                                {canManageStatus && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    onClick={() =>
+                                      setStatusTargetProduct(skuItem)
+                                    }
+                                    className={cn(
+                                      "h-7 w-7 cursor-pointer",
+                                      skuItem.isActive === false
+                                        ? "text-emerald-600 hover:bg-emerald-500/10"
+                                        : "text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
+                                    )}
+                                    title={
+                                      skuItem.isActive === false
+                                        ? "Reactivar SKU"
+                                        : "Deshabilitar SKU"
+                                    }
+                                  >
+                                    {skuItem.isActive === false ? (
+                                      <RotateCcw className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Ban className="w-3.5 h-3.5" />
+                                    )}
+                                  </Button>
+                                )}
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
                     </TableBody>
                   </Table>
-                )}
-              </Card>
+                </Card>
+              )}
+
+              {/* TAB 2: TODOS LOS LOTES DEL PRODUCTO */}
+              {selectedGroupTab === "lotes" && (
+                <Card className="overflow-hidden shadow-2xs border-border">
+                  <div className="p-3.5 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Boxes className="w-4 h-4 text-primary" />
+                      <CardTitle className="text-xs font-bold text-foreground uppercase tracking-wider">
+                        Lotes Físicos Consolidados
+                      </CardTitle>
+                    </div>
+                    {selectedProductGroup.skus.length > 1 && (
+                      <select
+                        value={drawerSkuFilter}
+                        onChange={(e) => setDrawerSkuFilter(e.target.value)}
+                        className="h-7 bg-background border border-input rounded-md px-2 text-[11px] font-mono text-foreground"
+                      >
+                        <option value="ALL">
+                          Todos los SKUs ({selectedProductGroup.allBatches.length})
+                        </option>
+                        {selectedProductGroup.skus.map((s) => {
+                          const code = s.sku || `#${s.id}`;
+                          return (
+                            <option key={s.id} value={code}>
+                              {code} ({s.brand?.name || "Genérico"})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                  </div>
+
+                  {(() => {
+                    const visibleBatches =
+                      drawerSkuFilter === "ALL"
+                        ? selectedProductGroup.allBatches
+                        : selectedProductGroup.allBatches.filter(
+                            (b) => b.sku === drawerSkuFilter
+                          );
+
+                    if (visibleBatches.length === 0) {
+                      return (
+                        <div className="py-12 text-center text-muted-foreground space-y-2">
+                          <Boxes className="w-8 h-8 mx-auto stroke-[1.5] text-muted-foreground/60" />
+                          <p className="text-xs font-medium">
+                            No hay lotes físicos registrados para esta selección.
+                          </p>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <Table>
+                        <TableHeader className="bg-muted/40 text-[11px] uppercase tracking-wider">
+                          <TableRow>
+                            <TableHead className="py-2.5 px-3 font-semibold">
+                              SKU
+                            </TableHead>
+                            <TableHead className="py-2.5 px-3 font-semibold">
+                              N° de Lote
+                            </TableHead>
+                            <TableHead className="py-2.5 px-3 font-semibold">
+                              Vencimiento
+                            </TableHead>
+                            <TableHead className="py-2.5 px-3 font-semibold">
+                              Ubicación
+                            </TableHead>
+                            <TableHead className="py-2.5 px-3 text-center font-semibold">
+                              Estado
+                            </TableHead>
+                            <TableHead className="py-2.5 px-3 text-right font-semibold">
+                              Saldo
+                            </TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {visibleBatches.map((batch, index) => {
+                            const variant = getBatchStatusVariant(batch.status);
+                            return (
+                              <TableRow
+                                key={`${batch.id ?? "batch"}-${index}`}
+                                className="hover:bg-muted/40 transition-colors"
+                              >
+                                <TableCell className="py-2.5 px-3 font-mono text-[11px] font-semibold text-foreground whitespace-nowrap">
+                                  {batch.sku}
+                                </TableCell>
+                                <TableCell className="py-2.5 px-3 font-mono font-bold text-xs text-amber-700 dark:text-amber-400">
+                                  #{batch.lotNumber}
+                                </TableCell>
+                                <TableCell className="py-2.5 px-3 text-muted-foreground whitespace-nowrap text-xs">
+                                  <span className="inline-flex items-center gap-1 font-mono">
+                                    <Calendar className="w-3 h-3 text-muted-foreground/70" />
+                                    {formatExpirationDate(batch.expirationDate)}
+                                  </span>
+                                </TableCell>
+                                <TableCell className="py-2.5 px-3 text-foreground text-xs">
+                                  <span className="inline-flex items-center gap-1">
+                                    <MapPin className="w-3 h-3 text-muted-foreground/70 shrink-0" />
+                                    <span>
+                                      {batch.location?.name || "Sin asignar"}
+                                    </span>
+                                  </span>
+                                </TableCell>
+                                <TableCell className="py-2.5 px-3 text-center whitespace-nowrap">
+                                  <Badge
+                                    variant={variant}
+                                    className="text-[10px]"
+                                  >
+                                    {batch.status}
+                                  </Badge>
+                                </TableCell>
+                                <TableCell className="py-2.5 px-3 text-right font-mono font-bold text-xs text-foreground">
+                                  {Number(batch.currentQuantity)}{" "}
+                                  <span className="text-[10px] font-normal text-muted-foreground font-sans">
+                                    {selectedProductGroup.baseUnitAbbreviation}
+                                  </span>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
+                    );
+                  })()}
+                </Card>
+              )}
             </div>
 
             {/* Footer del Drawer */}

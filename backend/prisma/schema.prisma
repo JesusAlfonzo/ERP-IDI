@@ -509,8 +509,9 @@ model Product {
   sku              String   @unique
   barcode          String?  @unique
   description      String?  @db.Text
-  isTaxExempt      Boolean  @default(false) @map("is_tax_exempt")
-  minStockAlert    Int      @default(0) @map("min_stock_alert")
+  isTaxExempt        Boolean  @default(false) @map("is_tax_exempt")
+  requiresExpiration Boolean  @default(true) @map("requires_expiration")
+  minStockAlert      Int      @default(0) @map("min_stock_alert")
   isReagent        Boolean  @default(false) @map("is_reagent")
   isLabReagent     Boolean  @default(false) @map("is_lab_reagent")
   labItemType      LabItemType? @map("lab_item_type")

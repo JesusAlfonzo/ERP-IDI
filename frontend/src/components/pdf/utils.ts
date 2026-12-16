@@ -1,53 +1,46 @@
 import { Font } from "@react-pdf/renderer";
 
 /**
- * Registra un callback de guionado inteligente universal para @react-pdf/renderer.
- * Por defecto, react-pdf utiliza un diccionario de inglés que nunca divide códigos,
- * SKUs, seriales o números largos, causando que desborden el ancho de su columna.
+ * Registra un callback de guionado seguro para @react-pdf/renderer.
  *
- * Con este callback registrado:
- * 1. Los códigos con delimitadores (-, _, /, ., :, #, |, \) se dividen en sus partes.
- * 2. Las secuencias alfanuméricas continuas densas (> 5 caracteres) se subdividen en fragmentos de 4 caracteres.
- * 3. En caso de códigos extremos (ej. 60+ caracteres como PBS-TEST-1794168318948), react-pdf ajusta
- *    de forma exacta cada fragmento a la línea disponible y salta a la siguiente sin desbordar la celda contigua.
+ * - Palabras normales en español (<= 16 caracteres) NUNCA se dividen: saltan
+ *   naturalmente en los espacios sin cortar sílabas ni palabras.
+ * - Solo los tokens técnicos largos sin espacios (> 16 caracteres, ej. SKUs,
+ *   lotes, referencias bancarias o hashes) se subdividen de forma controlada
+ *   para evitar que desborden el ancho de su columna en tablas.
  */
 try {
   Font.registerHyphenationCallback((word) => {
-    if (!word || word.length <= 4) return [word];
+    if (!word) return [""];
 
     // Limpiar caracteres no imprimibles o separadores invisibles previos
     const clean = word.replace(/[\u200b\u00ad]/g, "");
 
-    // Si contiene símbolos o delimitadores
+    // Nunca dividir palabras normales en español ni códigos cortos
+    if (clean.length <= 16) return [clean];
+
+    // Token largo con delimitadores técnicos (-, _, /, ., :, #, |, \)
     if (/[-_/.:#|\\]/.test(clean)) {
+      const rawParts = clean.split(/(?=[-_/.:#|\\])/).filter(Boolean);
       const parts: string[] = [];
-      let current = "";
-      for (let i = 0; i < clean.length; i++) {
-        if (i > 0 && /[-_/.:#|\\]/.test(clean[i])) {
-          if (current) parts.push(current);
-          current = clean[i];
-        } else {
-          current += clean[i];
-          if (current.length >= 5) {
-            parts.push(current);
-            current = "";
+      for (const part of rawParts) {
+        if (part.length > 14) {
+          for (let i = 0; i < part.length; i += 8) {
+            parts.push(part.slice(i, i + 8));
           }
+        } else {
+          parts.push(part);
         }
       }
-      if (current) parts.push(current);
-      return parts.filter(Boolean);
+      return parts.length > 0 ? parts : [clean];
     }
 
-    // Si es un código o token largo continuo sin separadores (> 6 caracteres)
-    if (clean.length > 6) {
-      const parts: string[] = [];
-      for (let i = 0; i < clean.length; i += 4) {
-        parts.push(clean.slice(i, i + 4));
-      }
-      return parts;
+    // Token largo continuo sin espacios (> 16 chars, ej. hash o referencia larga)
+    const chunks: string[] = [];
+    for (let i = 0; i < clean.length; i += 8) {
+      chunks.push(clean.slice(i, i + 8));
     }
-
-    return [clean];
+    return chunks;
   });
 } catch {
   // Manejo seguro para SSR o entornos sin Font

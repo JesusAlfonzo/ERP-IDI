@@ -44,6 +44,7 @@ interface ReceptionRow {
   receivedQuantity: number;
   lotNumber: string;
   expirationDate: string;
+  requiresExpiration: boolean;
   locationId: number;
   isConforming: boolean;
 }
@@ -103,6 +104,10 @@ export default function ReceiveOrderPage() {
             receivedQuantity: pending,
             lotNumber: "",
             expirationDate: "",
+            requiresExpiration:
+              Boolean(item.product?.isReagent) ||
+              Boolean(item.product?.isLabReagent) ||
+              item.product?.requiresExpiration !== false,
             locationId: defaultLocId,
             isConforming: true,
           };
@@ -176,14 +181,14 @@ export default function ReceiveOrderPage() {
         !it.lotNumber.trim() ||
         Number(it.receivedQuantity) <= 0 ||
         Number(it.receivedQuantity) > it.pendingQuantity ||
-        !it.expirationDate
+        (it.requiresExpiration && !it.expirationDate)
     );
 
     if (hasInvalidRow) {
       setFeedback({
         status: "error",
         message:
-          "Verifique que todos los lotes tengan número de identificación, fecha de vencimiento y una cantidad válida dentro del saldo pendiente.",
+          "Verifique que todos los lotes tengan número de identificación, una cantidad válida dentro del saldo pendiente y fecha de vencimiento en los productos perecederos.",
       });
       return;
     }
@@ -196,7 +201,7 @@ export default function ReceiveOrderPage() {
         items: itemsData.map((row) => ({
           orderItemId: row.orderItemId,
           lotNumber: row.lotNumber.trim().toUpperCase(),
-          expirationDate: row.expirationDate,
+          expirationDate: row.expirationDate || null,
           quantityReceived: Number(row.receivedQuantity),
           locationId: Number(row.locationId),
           requiresQuarantine: !row.isConforming,
@@ -635,7 +640,9 @@ export default function ReceiveOrderPage() {
                       <div className="md:col-span-2 space-y-1">
                         <Label className="flex items-center gap-1 text-[11px] font-medium">
                           <Calendar className="w-3 h-3 text-muted-foreground" />
-                          Vencimiento *
+                          {row.requiresExpiration
+                            ? "Vencimiento *"
+                            : "Vencimiento (Opcional)"}
                         </Label>
                         <Input
                           type="date"
@@ -644,8 +651,13 @@ export default function ReceiveOrderPage() {
                             handleRowChange(idx, "expirationDate", e.target.value)
                           }
                           className="h-9 text-xs"
-                          required
+                          required={row.requiresExpiration}
                         />
+                        {!row.requiresExpiration && (
+                          <p className="text-[10px] text-muted-foreground leading-tight">
+                            No perecedero (opcional)
+                          </p>
+                        )}
                       </div>
 
                       <div className="md:col-span-3 space-y-1">

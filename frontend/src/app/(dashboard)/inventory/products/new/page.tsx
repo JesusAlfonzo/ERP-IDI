@@ -50,6 +50,7 @@ export default function NewProductPage() {
   const [minStockAlert, setMinStockAlert] = useState<number | "">(5);
   const [isReagent, setIsReagent] = useState(false);
   const [isTaxExempt, setIsTaxExempt] = useState(true);
+  const [requiresExpiration, setRequiresExpiration] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{
     status: "success" | "error";
@@ -58,6 +59,18 @@ export default function NewProductPage() {
 
   useEffect(() => {
     let ignore = false;
+    // Prellenar si viene desde "Agregar SKU / Presentación" en la ficha de un producto
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const preName = params.get("name");
+      const preCategoryId = params.get("categoryId");
+      const preBaseUnitId = params.get("baseUnitId");
+      const preReqExp = params.get("requiresExpiration");
+      if (preName) setName(preName);
+      if (preCategoryId) setCategoryId(preCategoryId);
+      if (preBaseUnitId) setBaseUnitId(preBaseUnitId);
+      if (preReqExp === "false") setRequiresExpiration(false);
+    }
     void (async () => {
       try {
         const catalogs = await InventoryClientService.getCatalogs();
@@ -119,6 +132,7 @@ export default function NewProductPage() {
         minStockAlert: minStockAlert ? Number(minStockAlert) : 0,
         isReagent,
         isTaxExempt,
+        requiresExpiration: isReagent ? true : requiresExpiration,
       });
 
       toast.success(`Insumo "${name.trim()}" registrado correctamente en el catálogo.`);
@@ -298,7 +312,11 @@ export default function NewProductPage() {
                 <Checkbox
                   id="isReagent-check"
                   checked={isReagent}
-                  onCheckedChange={(checked) => setIsReagent(Boolean(checked))}
+                  onCheckedChange={(checked) => {
+                    const next = Boolean(checked);
+                    setIsReagent(next);
+                    if (next) setRequiresExpiration(true);
+                  }}
                 />
                 <div className="space-y-0.5">
                   <Label
@@ -310,6 +328,31 @@ export default function NewProductPage() {
                   </Label>
                   <span className="text-[10px] text-purple-700 block">
                     Activa auditoría estricta de fecha de caducidad y cadena de frío por lote
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 p-2.5 rounded-lg border border-amber-200/90 bg-amber-50/40">
+                <Checkbox
+                  id="requiresExpiration-check"
+                  checked={isReagent ? true : requiresExpiration}
+                  disabled={isReagent}
+                  onCheckedChange={(checked) =>
+                    setRequiresExpiration(Boolean(checked))
+                  }
+                />
+                <div className="space-y-0.5">
+                  <Label
+                    htmlFor="requiresExpiration-check"
+                    className="text-xs font-bold text-foreground cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Thermometer className="w-3.5 h-3.5 text-amber-600" />
+                    Requiere Fecha de Vencimiento (Perecedero)
+                  </Label>
+                  <span className="text-[10px] text-muted-foreground block">
+                    {isReagent
+                      ? "Obligatorio para reactivos clínicos y de laboratorio."
+                      : "Desmarcar para artículos no perecederos (ej. engrapadoras, papelería, mobiliario)."}
                   </span>
                 </div>
               </div>

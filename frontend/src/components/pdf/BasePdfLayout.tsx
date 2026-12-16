@@ -9,112 +9,97 @@ import {
   StyleSheet,
 } from "@react-pdf/renderer";
 import { PDF_COLORS, PDF_FONTS, PDF_INSTITUTION } from "./theme";
+import { PdfIacLogo } from "./PdfIacLogo";
 import "./utils";
 
 const styles = StyleSheet.create({
   pagePortrait: {
     fontFamily: PDF_FONTS.regular,
-    fontSize: 8,
-    lineHeight: 1.3,
+    fontSize: 8.2,
     color: PDF_COLORS.textPrimary,
     backgroundColor: PDF_COLORS.bgWhite,
-    paddingTop: 24,
-    paddingBottom: 34,
+    paddingTop: 28,
+    paddingBottom: 56,
     paddingHorizontal: 28,
   },
   pageLandscape: {
     fontFamily: PDF_FONTS.regular,
-    fontSize: 8,
-    lineHeight: 1.3,
+    fontSize: 8.2,
     color: PDF_COLORS.textPrimary,
     backgroundColor: PDF_COLORS.bgWhite,
-    paddingTop: 22,
-    paddingBottom: 32,
-    paddingHorizontal: 24,
+    paddingTop: 28,
+    paddingBottom: 56,
+    paddingHorizontal: 28,
   },
 
-  // Encabezado
+  // Encabezado Institucional
   headerContainer: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "flex-start",
-    borderBottomWidth: 1.5,
+    borderBottomWidth: 1.4,
     borderBottomColor: PDF_COLORS.navyDark,
     borderBottomStyle: "solid",
-    paddingBottom: 7,
-    marginBottom: 8,
+    paddingBottom: 9,
+    marginBottom: 12,
   },
   institutionCol: {
     flexDirection: "row",
     alignItems: "center",
     width: "58%",
   },
-  logoBox: {
-    width: 42,
-    height: 42,
-    backgroundColor: PDF_COLORS.navyDark,
-    borderRadius: 4,
-    justifyContent: "center",
-    alignItems: "center",
-    marginRight: 8,
-  },
-  logoTextIAC: {
-    color: PDF_COLORS.bgWhite,
-    fontSize: 11,
-    fontFamily: PDF_FONTS.bold,
-    letterSpacing: 1,
-  },
-  logoTextIDI: {
-    color: "#93c5fd",
-    fontSize: 6.5,
-    fontFamily: PDF_FONTS.bold,
-    letterSpacing: 0.5,
+  logoWrapper: {
+    marginRight: 10,
+    flexShrink: 0,
   },
   institutionInfo: {
     flexDirection: "column",
+    flexShrink: 1,
   },
   institutionName: {
     fontSize: 9.5,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
     textTransform: "uppercase",
+    letterSpacing: 0.2,
   },
   institutionSub: {
-    fontSize: 7.2,
+    fontSize: 7.4,
     fontFamily: PDF_FONTS.regular,
     color: PDF_COLORS.textSecondary,
-    marginTop: 0.5,
+    marginTop: 1.5,
   },
   institutionRif: {
     fontSize: 7,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.textMuted,
-    marginTop: 0.5,
+    marginTop: 1.5,
   },
   docMetaCol: {
     width: "40%",
     alignItems: "flex-end",
   },
   docTitle: {
-    fontSize: 10.5,
+    fontSize: 11,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
     textTransform: "uppercase",
     textAlign: "right",
+    letterSpacing: 0.2,
   },
   docSubtitlePill: {
     backgroundColor: PDF_COLORS.navyLight,
     borderWidth: 0.5,
-    borderColor: PDF_COLORS.navyMedium,
+    borderColor: PDF_COLORS.navyBorder,
     borderStyle: "solid",
     borderRadius: 3,
-    paddingHorizontal: 5,
-    paddingVertical: 1.5,
-    marginTop: 2,
-    marginBottom: 2.5,
+    paddingHorizontal: 6,
+    paddingVertical: 1.8,
+    marginTop: 3,
+    marginBottom: 3.5,
   },
   docSubtitleText: {
-    fontSize: 6.2,
+    fontSize: 6.4,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyMedium,
     textTransform: "uppercase",
@@ -124,43 +109,67 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "flex-end",
     alignItems: "center",
-    marginTop: 1,
+    marginTop: 1.5,
   },
   metaLabel: {
-    fontSize: 7,
+    fontSize: 7.2,
     color: PDF_COLORS.textMuted,
     marginRight: 4,
   },
   metaValue: {
-    fontSize: 7,
+    fontSize: 7.4,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.textPrimary,
+  },
+
+  // Separador de Sección
+  sectionDivider: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    borderBottomWidth: 0.8,
+    borderBottomColor: PDF_COLORS.borderFaint,
+    borderBottomStyle: "solid",
+    paddingBottom: 3,
+    marginTop: 10,
+    marginBottom: 7,
+  },
+  sectionDividerTitle: {
+    fontSize: 7.6,
+    fontFamily: PDF_FONTS.bold,
+    color: PDF_COLORS.navyDark,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  sectionDividerSub: {
+    fontSize: 6.8,
+    color: PDF_COLORS.textMuted,
   },
 
   // Barra de Metadatos Rápida
   infoBar: {
     flexDirection: "row",
     justifyContent: "space-between",
-    backgroundColor: PDF_COLORS.bgHeader,
+    backgroundColor: PDF_COLORS.bgSubtle,
     borderWidth: 0.6,
-    borderColor: PDF_COLORS.borderLight,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
     borderRadius: 3,
-    paddingVertical: 3.5,
-    paddingHorizontal: 8,
-    marginBottom: 8,
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+    marginBottom: 10,
   },
   infoBarItem: {
     flexDirection: "row",
     alignItems: "center",
   },
   infoBarLabel: {
-    fontSize: 6.8,
+    fontSize: 7,
     color: PDF_COLORS.textMuted,
-    marginRight: 3,
+    marginRight: 3.5,
   },
   infoBarValue: {
-    fontSize: 6.8,
+    fontSize: 7.2,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.textPrimary,
   },
@@ -169,41 +178,42 @@ const styles = StyleSheet.create({
   gridContainer: {
     flexDirection: "row",
     justifyContent: "space-between",
-    marginBottom: 8,
+    marginBottom: 10,
   },
   card: {
-    borderWidth: 0.7,
-    borderColor: PDF_COLORS.borderLight,
+    borderWidth: 0.6,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
     borderRadius: 4,
     backgroundColor: PDF_COLORS.bgSubtle,
-    padding: 6,
+    padding: 8,
   },
   cardHeader: {
     borderBottomWidth: 0.5,
-    borderBottomColor: PDF_COLORS.borderLight,
+    borderBottomColor: PDF_COLORS.borderFaint,
     borderBottomStyle: "solid",
-    paddingBottom: 2,
-    marginBottom: 3.5,
+    paddingBottom: 3,
+    marginBottom: 4.5,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
   cardTitle: {
-    fontSize: 6.8,
+    fontSize: 7.2,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
     textTransform: "uppercase",
     letterSpacing: 0.4,
   },
   cardBadge: {
-    fontSize: 6,
+    fontSize: 6.4,
     color: PDF_COLORS.textMuted,
   },
   cardLine: {
-    fontSize: 6.8,
+    fontSize: 7.4,
     color: PDF_COLORS.textSecondary,
-    marginBottom: 1,
+    marginBottom: 2,
+    lineHeight: 1.32,
   },
   cardLabel: {
     fontFamily: PDF_FONTS.bold,
@@ -214,15 +224,15 @@ const styles = StyleSheet.create({
   signaturesContainer: {
     flexDirection: "row",
     justifyContent: "space-between",
-    marginBottom: 6,
-    marginTop: 4,
+    marginBottom: 8,
+    marginTop: 8,
   },
   signatureCard: {
     borderWidth: 0.6,
-    borderColor: PDF_COLORS.borderLight,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
-    borderRadius: 3,
-    padding: 5,
+    borderRadius: 4,
+    padding: 7,
     alignItems: "center",
     backgroundColor: PDF_COLORS.bgWhite,
   },
@@ -233,90 +243,101 @@ const styles = StyleSheet.create({
     borderColor: PDF_COLORS.borderFaint,
     borderStyle: "dashed",
     borderRadius: 2,
-    marginBottom: 3.5,
+    marginBottom: 5,
     justifyContent: "center",
     alignItems: "center",
   },
   stampBoxText: {
-    fontSize: 5.2,
+    fontSize: 5.6,
     color: PDF_COLORS.textFaint,
     fontFamily: PDF_FONTS.regular,
     textTransform: "uppercase",
     letterSpacing: 0.5,
   },
   sigLine: {
-    width: "80%",
+    width: "82%",
     borderBottomWidth: 0.6,
     borderBottomColor: PDF_COLORS.textSecondary,
     borderBottomStyle: "solid",
-    marginBottom: 2.5,
+    marginBottom: 3,
   },
   sigRole: {
-    fontSize: 6.5,
+    fontSize: 6.8,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
     textAlign: "center",
     textTransform: "uppercase",
   },
   sigDepartment: {
-    fontSize: 5.6,
+    fontSize: 6,
     color: PDF_COLORS.textMuted,
     textAlign: "center",
-    marginTop: 0.5,
+    marginTop: 1,
   },
   sigName: {
-    fontSize: 5.8,
+    fontSize: 6.4,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.textSecondary,
     textAlign: "center",
-    marginTop: 0.5,
+    marginTop: 1,
   },
 
   // Caja de Notas / Cláusula Legal
   noticeBox: {
-    borderWidth: 0.5,
-    borderColor: PDF_COLORS.borderLight,
+    borderWidth: 0.6,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
-    borderRadius: 3,
+    borderRadius: 4,
     backgroundColor: PDF_COLORS.bgSubtle,
-    padding: 5,
-    marginBottom: 6,
+    padding: 7,
+    marginBottom: 8,
   },
   noticeTitle: {
-    fontSize: 6.2,
+    fontSize: 6.8,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
     textTransform: "uppercase",
-    marginBottom: 1,
+    marginBottom: 2,
   },
   noticeText: {
-    fontSize: 6.2,
+    fontSize: 7,
     color: PDF_COLORS.textSecondary,
-    lineHeight: 1.25,
+    lineHeight: 1.35,
   },
 
-  // Pie de Página Fijo
+  // Pie de Página Fijo Institucional (2 líneas + paginación)
   footerContainer: {
     position: "absolute",
-    bottom: 12,
+    bottom: 14,
     left: 28,
     right: 28,
-    borderTopWidth: 0.5,
-    borderTopColor: PDF_COLORS.borderLight,
+    borderTopWidth: 0.6,
+    borderTopColor: PDF_COLORS.borderFaint,
     borderTopStyle: "solid",
-    paddingTop: 3,
+    paddingTop: 5,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
-  footerLegal: {
-    fontSize: 5.6,
+  footerInfoCol: {
+    flexDirection: "column",
+    width: "82%",
+  },
+  footerLinePrimary: {
+    fontSize: 6.1,
+    color: PDF_COLORS.textSecondary,
+  },
+  footerLineSecondary: {
+    fontSize: 5.9,
     color: PDF_COLORS.textMuted,
+    marginTop: 1.5,
   },
   footerPagination: {
-    fontSize: 6,
+    width: "16%",
+    fontSize: 6.6,
     fontFamily: PDF_FONTS.bold,
     color: PDF_COLORS.navyDark,
+    textAlign: "right",
   },
 });
 
@@ -336,7 +357,7 @@ export function BasePdfDocument({
   title,
   author = PDF_INSTITUTION.fullName,
   subject = "Documento Oficial ERP-IDI",
-  keywords = "ERP-IDI, Laboratorio, Almacén, Control Institucional",
+  keywords = "ERP-IDI, IAC, Inmunología, Laboratorio, Almacén, Control Institucional",
   children,
 }: BasePdfDocumentProps) {
   return (
@@ -366,16 +387,23 @@ export function PdfPage({
     <Page
       size="LETTER"
       orientation={orientation}
-      style={orientation === "landscape" ? styles.pageLandscape : styles.pagePortrait}
+      style={
+        orientation === "landscape" ? styles.pageLandscape : styles.pagePortrait
+      }
     >
       {children}
 
-      {/* Pie de página con paginación dinámica fija */}
+      {/* Pie de página institucional fijo en todas las páginas */}
       <View style={styles.footerContainer} fixed>
-        <Text style={styles.footerLegal}>
-          {legalNotice ||
-            `${PDF_INSTITUTION.systemSignature} · RIF: ${PDF_INSTITUTION.rif}`}
-        </Text>
+        <View style={styles.footerInfoCol}>
+          <Text style={styles.footerLinePrimary}>
+            {legalNotice ||
+              `Inmunología Asociación Civil (IAC) · RIF ${PDF_INSTITUTION.rif} · ${PDF_INSTITUTION.addressShort}`}
+          </Text>
+          <Text style={styles.footerLineSecondary}>
+            Tel: {PDF_INSTITUTION.phone} · {PDF_INSTITUTION.contactEmail}
+          </Text>
+        </View>
         <Text
           style={styles.footerPagination}
           render={({ pageNumber, totalPages }) =>
@@ -394,6 +422,7 @@ export interface PdfHeaderProps {
   date?: string;
   status?: string;
   badge?: string;
+  logoUrl?: string | null;
 }
 
 export function PdfHeader({
@@ -403,6 +432,7 @@ export function PdfHeader({
   date,
   status,
   badge,
+  logoUrl,
 }: PdfHeaderProps) {
   const formattedDate =
     date ||
@@ -415,9 +445,8 @@ export function PdfHeader({
   return (
     <View style={styles.headerContainer}>
       <View style={styles.institutionCol}>
-        <View style={styles.logoBox}>
-          <Text style={styles.logoTextIAC}>IAC</Text>
-          <Text style={styles.logoTextIDI}>IDI</Text>
+        <View style={styles.logoWrapper}>
+          <PdfIacLogo size={42} logoUrl={logoUrl} />
         </View>
         <View style={styles.institutionInfo}>
           <Text style={styles.institutionName}>{PDF_INSTITUTION.name}</Text>
@@ -452,6 +481,33 @@ export function PdfHeader({
   );
 }
 
+export interface PdfSectionDividerProps {
+  title: string;
+  subtitle?: string;
+  breakBefore?: boolean;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  style?: any;
+}
+
+export function PdfSectionDivider({
+  title,
+  subtitle,
+  breakBefore = false,
+  style,
+}: PdfSectionDividerProps) {
+  return (
+    <View
+      style={[styles.sectionDivider, style]}
+      break={breakBefore}
+      minPresenceAhead={40}
+      wrap={false}
+    >
+      <Text style={styles.sectionDividerTitle}>{title}</Text>
+      {subtitle && <Text style={styles.sectionDividerSub}>{subtitle}</Text>}
+    </View>
+  );
+}
+
 export interface InfoBarItem {
   label: string;
   value: string | number;
@@ -459,7 +515,7 @@ export interface InfoBarItem {
 
 export function PdfInfoBar({ items }: { items: InfoBarItem[] }) {
   return (
-    <View style={styles.infoBar}>
+    <View style={styles.infoBar} wrap={false}>
       {items.map((item, idx) => (
         <View key={idx} style={styles.infoBarItem}>
           <Text style={styles.infoBarLabel}>{item.label}:</Text>
@@ -489,7 +545,7 @@ export function PdfInfoCard({
   width = "49%",
 }: PdfInfoCardProps) {
   return (
-    <View style={[styles.card, { width }]}>
+    <View style={[styles.card, { width }]} wrap={false}>
       <View style={styles.cardHeader}>
         <Text style={styles.cardTitle}>{title}</Text>
         {badge && <Text style={styles.cardBadge}>{badge}</Text>}
@@ -566,7 +622,7 @@ export function PdfNotice({
   text: string;
   variant?: "default" | "warning" | "success" | "danger";
 }) {
-  let borderColor = PDF_COLORS.borderLight;
+  let borderColor = PDF_COLORS.borderFaint;
   let bgColor = PDF_COLORS.bgSubtle;
   let titleColor = PDF_COLORS.navyDark;
 

@@ -160,6 +160,7 @@ export const createProduct = async (
       barcode,
       description,
       isTaxExempt,
+      requiresExpiration,
       minStockAlert,
       isReagent,
       isLabReagent,
@@ -191,6 +192,9 @@ export const createProduct = async (
       barcode: barcode ? String(barcode) : null,
       description: description ? String(description) : null,
       isTaxExempt: Boolean(isTaxExempt),
+      ...(requiresExpiration !== undefined
+        ? { requiresExpiration: Boolean(requiresExpiration) }
+        : {}),
       minStockAlert: minStockAlert ? Number(minStockAlert) : 0,
       isLabReagent: isLabReagentVal,
       isReagent: isReagent !== undefined ? Boolean(isReagent) : isLabReagentVal,
@@ -243,6 +247,7 @@ export const updateProduct = async (
       barcode,
       description,
       isTaxExempt,
+      requiresExpiration,
       minStockAlert,
       isReagent,
       isLabReagent,
@@ -277,6 +282,9 @@ export const updateProduct = async (
     }
     if (isTaxExempt !== undefined) {
       updateData.isTaxExempt = Boolean(isTaxExempt);
+    }
+    if (requiresExpiration !== undefined) {
+      updateData.requiresExpiration = Boolean(requiresExpiration);
     }
     if (minStockAlert !== undefined) {
       updateData.minStockAlert = Number(minStockAlert);

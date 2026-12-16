@@ -29,7 +29,7 @@ export interface ReceiveOrderItemDTO {
   orderItemId: bigint;
   quantityReceived: number;
   lotNumber: string;
-  expirationDate: Date;
+  expirationDate?: Date | null;
   locationId?: number;
   requiresQuarantine?: boolean;
 }
@@ -964,24 +964,48 @@ export class OrderService {
           );
         }
 
-        const expDate = receivedItem.expirationDate;
-        if (!(expDate instanceof Date) || Number.isNaN(expDate.getTime())) {
+        const matchedOrderItem = order.items.find(
+          (it) => it.id === receivedItem.orderItemId
+        );
+        if (!matchedOrderItem) {
           throw createHttpError(
-            400,
-            'La fecha de vencimiento (expirationDate) no es válida'
+            404,
+            `El ítem de orden #${key} no pertenece a esta orden de compra`
           );
         }
 
-        const expUtc = Date.UTC(
-          expDate.getUTCFullYear(),
-          expDate.getUTCMonth(),
-          expDate.getUTCDate()
-        );
-        if (expUtc < todayUtc) {
+        const mustHaveExpiration =
+          matchedOrderItem.product.requiresExpiration ||
+          matchedOrderItem.product.isReagent ||
+          matchedOrderItem.product.isLabReagent;
+
+        const expDate = receivedItem.expirationDate ?? null;
+        if (mustHaveExpiration && !expDate) {
           throw createHttpError(
             400,
-            'No se puede recibir un lote con fecha de vencimiento ya pasada'
+            `El producto "${matchedOrderItem.product.name}" es perecedero y requiere fecha de vencimiento obligatoria`
           );
+        }
+
+        if (expDate !== null) {
+          if (!(expDate instanceof Date) || Number.isNaN(expDate.getTime())) {
+            throw createHttpError(
+              400,
+              'La fecha de vencimiento (expirationDate) no es válida'
+            );
+          }
+
+          const expUtc = Date.UTC(
+            expDate.getUTCFullYear(),
+            expDate.getUTCMonth(),
+            expDate.getUTCDate()
+          );
+          if (expUtc < todayUtc) {
+            throw createHttpError(
+              400,
+              'No se puede recibir un lote con fecha de vencimiento ya pasada'
+            );
+          }
         }
 
         requestedLocationIds.add(receivedItem.locationId ?? 1);
@@ -1076,7 +1100,7 @@ export class OrderService {
             lotNumber: normalizedLot,
             currentQuantity: baseQuantityToAdd,
             costPrice: costPerBaseUnit,
-            expirationDate: receivedItem.expirationDate,
+            expirationDate: receivedItem.expirationDate ?? null,
             status: initialStatus,
           },
         });

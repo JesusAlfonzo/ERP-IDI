@@ -315,6 +315,8 @@ export interface PurchaseOrderItem {
     name: string;
     sku?: string | null;
     isReagent?: boolean;
+    isLabReagent?: boolean;
+    requiresExpiration?: boolean;
     unitOfMeasure?: string;
     baseUnit?: {
       id?: number;
@@ -506,7 +508,7 @@ export interface ReceiveOrderItemPayload {
   orderItemId: number;
   quantityReceived: number;
   lotNumber: string;
-  expirationDate: string;
+  expirationDate?: string | null;
   locationId?: number;
   requiresQuarantine?: boolean;
 }

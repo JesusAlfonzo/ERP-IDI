@@ -229,18 +229,23 @@ export const receiveOrder = async (
       if (
         !item.orderItemId ||
         !item.quantityReceived ||
-        !item.lotNumber ||
-        !item.expirationDate
+        !item.lotNumber
       ) {
         throw new Error(
-          'Cada ítem requiere orderItemId, quantityReceived, lotNumber y expirationDate'
+          'Cada ítem requiere orderItemId, quantityReceived y lotNumber'
         );
       }
+      const parsedExp =
+        item.expirationDate !== undefined &&
+        item.expirationDate !== null &&
+        String(item.expirationDate).trim() !== ''
+          ? new Date(item.expirationDate)
+          : null;
       return {
         orderItemId: BigInt(item.orderItemId),
         quantityReceived: Number(item.quantityReceived),
         lotNumber: String(item.lotNumber),
-        expirationDate: new Date(item.expirationDate),
+        expirationDate: parsedExp,
         locationId: item.locationId ? Number(item.locationId) : 1,
         requiresQuarantine:
           item.requiresQuarantine !== undefined

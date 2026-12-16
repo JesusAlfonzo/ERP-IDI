@@ -7,24 +7,25 @@ import { processPdfCellContent } from "./utils";
 
 const styles = StyleSheet.create({
   tableContainer: {
-    marginBottom: 8,
-    borderWidth: 0.8,
-    borderColor: PDF_COLORS.borderLight,
+    marginBottom: 10,
+    borderWidth: 0.7,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
-    borderRadius: 4,
-    overflow: "hidden",
+    borderRadius: 3,
+    // Nota: NO usar overflow: "hidden" aquí; en @react-pdf/renderer recorta filas
+    // cuando la tabla se pagina en múltiples hojas.
   },
   tableHeader: {
     flexDirection: "row",
     backgroundColor: PDF_COLORS.navyDark,
-    paddingVertical: 4,
-    paddingHorizontal: 2,
+    paddingVertical: 5,
+    paddingHorizontal: 3,
     alignItems: "flex-start",
   },
   tableHeaderCell: {
     color: PDF_COLORS.bgWhite,
     fontFamily: PDF_FONTS.bold,
-    fontSize: 6.8,
+    fontSize: 7,
     textTransform: "uppercase",
     letterSpacing: 0.3,
   },
@@ -33,25 +34,25 @@ const styles = StyleSheet.create({
     borderTopWidth: 0.5,
     borderTopColor: PDF_COLORS.borderFaint,
     borderTopStyle: "solid",
-    paddingVertical: 3.5,
-    paddingHorizontal: 2,
-    alignItems: "flex-start", // Alineación superior uniforme para filas con varias líneas
+    paddingVertical: 4.5,
+    paddingHorizontal: 3,
+    alignItems: "flex-start",
   },
   tableRowAlt: {
     backgroundColor: PDF_COLORS.bgSubtle,
   },
   cellContainer: {
-    paddingRight: 4, // Margen de seguridad estricto entre columnas contiguas
-    paddingLeft: 2,
-    overflow: "hidden", // Bloqueo de desbordamiento horizontal sobre la columna vecina
+    paddingRight: 4.5,
+    paddingLeft: 2.5,
+    overflow: "hidden",
     flexShrink: 0,
     flexGrow: 0,
   },
   tableCell: {
-    fontSize: 7,
+    fontSize: 7.5,
     fontFamily: PDF_FONTS.regular,
     color: PDF_COLORS.textSecondary,
-    lineHeight: 1.25,
+    lineHeight: 1.32,
   },
   tableCellBold: {
     fontFamily: PDF_FONTS.bold,
@@ -71,12 +72,22 @@ export function PdfTable({ children, style }: PdfTableProps) {
 
 export interface PdfTableHeaderProps {
   children: React.ReactNode;
+  /** Nota: no usar `fixed` dentro de `<PdfTable>` (View anidado), ya que @react-pdf/renderer v4 falla con `unsupported number`. */
+  fixed?: boolean;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   style?: any;
 }
 
-export function PdfTableHeader({ children, style }: PdfTableHeaderProps) {
-  return <View style={[styles.tableHeader, style]}>{children}</View>;
+export function PdfTableHeader({
+  children,
+  fixed = false,
+  style,
+}: PdfTableHeaderProps) {
+  return (
+    <View style={[styles.tableHeader, style]} wrap={false} {...(fixed ? { fixed: true } : {})}>
+      {children}
+    </View>
+  );
 }
 
 export interface PdfTableHeaderCellProps {
@@ -97,12 +108,7 @@ export function PdfTableHeaderCell({
 
   return (
     <View style={[styles.cellContainer, { width }, style]}>
-      <Text
-        style={[
-          styles.tableHeaderCell,
-          { textAlign: align },
-        ]}
-      >
+      <Text style={[styles.tableHeaderCell, { textAlign: align }]}>
         {content as React.ReactNode}
       </Text>
     </View>
@@ -125,11 +131,7 @@ export function PdfTableRow({
 }: PdfTableRowProps) {
   return (
     <View
-      style={[
-        styles.tableRow,
-        isAlt ? styles.tableRowAlt : {},
-        style,
-      ]}
+      style={[styles.tableRow, isAlt ? styles.tableRowAlt : {}, style]}
       wrap={wrap}
     >
       {children}

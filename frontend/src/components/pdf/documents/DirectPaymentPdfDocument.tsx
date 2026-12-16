@@ -12,7 +12,7 @@ import {
   PdfSignatures,
   PdfNotice,
 } from "../BasePdfLayout";
-import { PDF_COLORS, PDF_FONTS } from "../theme";
+import { PDF_COLORS, PDF_FONTS, PDF_INSTITUTION } from "../theme";
 import { getCurrencySymbol } from "@/utils/currency";
 
 const styles = StyleSheet.create({
@@ -219,7 +219,7 @@ export function DirectPaymentPdfDocument({
 
           <PdfInfoCard
             title="Cuenta Bancaria de Origen"
-            badge="Tesoreria IDI"
+            badge="Tesorería IDI"
             fields={[
               {
                 label: "Entidad Financiera",
@@ -234,8 +234,7 @@ export function DirectPaymentPdfDocument({
               {
                 label: "Titular",
                 value:
-                  payment.sourceAccount?.holderName ||
-                  "INMUNOLOGIA ASOCIACION CIVIL",
+                  payment.sourceAccount?.holderName || PDF_INSTITUTION.name,
               },
               {
                 label: "Referencia / Comprobante",
@@ -280,7 +279,7 @@ export function DirectPaymentPdfDocument({
         <PdfSignatures
           signatures={[
             {
-              role: "Elaborado por (Tesoreria)",
+              role: "Elaborado por (Tesorería)",
               name: payment.registeredBy?.fullName || "Unidad de Pagos",
               department: "Tesorería y Control Bancario",
               stampText: "Firma / Sello Tesorería",

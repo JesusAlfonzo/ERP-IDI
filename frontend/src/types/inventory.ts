@@ -51,7 +51,9 @@ export interface Product {
   minStockAlert: number;
   isActive?: boolean;
   isTaxExempt?: boolean;
+  requiresExpiration?: boolean;
   isReagent?: boolean;
+  isLabReagent?: boolean;
   conversionFactor?: number;
   categoryId: number;
   brandId?: number | null;
@@ -92,6 +94,7 @@ export interface CreateProductPayload {
   barcode?: string | null;
   description?: string | null;
   isTaxExempt?: boolean;
+  requiresExpiration?: boolean;
   minStockAlert?: number;
   isReagent?: boolean;
 }

@@ -165,6 +165,7 @@ export const CreateProductSchema = z
       .max(2000, 'La descripción no puede superar 2000 caracteres')
       .nullish(),
     isTaxExempt: z.boolean().optional(),
+    requiresExpiration: z.boolean().optional(),
     minStockAlert: MinStockAlertSchema.optional(),
     isReagent: z.boolean().optional(),
     isLabReagent: z.boolean().optional(),
@@ -288,6 +289,7 @@ export const UpdateProductSchema = z
       .max(2000, 'La descripción no puede superar 2000 caracteres')
       .nullish(),
     isTaxExempt: z.boolean().optional(),
+    requiresExpiration: z.boolean().optional(),
     minStockAlert: MinStockAlertSchema.optional(),
     isReagent: z.boolean().optional(),
     isLabReagent: z.boolean().optional(),

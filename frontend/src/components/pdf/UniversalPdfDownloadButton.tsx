@@ -17,6 +17,7 @@ import {
   FileCheck,
   Printer,
 } from "lucide-react";
+import { useIacLogoSrc } from "./PdfIacLogo";
 
 // Importación dinámica segura para Next.js App Router (SSR: false)
 const PDFDownloadLink = dynamic(
@@ -73,7 +74,7 @@ export function UniversalPdfDownloadButton({
   previewLabel = "Vista Previa",
   showPreview = true,
   dialogTitle,
-  dialogSubtitle = "Documento Oficial SENIAT / ERP-IDI · Instituto de Inmunología Clínica (RIF: J-30710739-1)",
+  dialogSubtitle = "Documento Oficial · Inmunología Asociación Civil (IAC) · RIF: J-30710739-1",
   size = "sm",
   variant = "outline",
   className = "",
@@ -83,11 +84,12 @@ export function UniversalPdfDownloadButton({
     () => true,
     () => false
   );
+  const { ready: logoReady } = useIacLogoSrc();
   const [showPreviewModal, setShowPreviewModal] = useState(false);
 
   const cleanFileName = fileName.endsWith(".pdf") ? fileName : `${fileName}.pdf`;
 
-  if (!mounted) {
+  if (!mounted || !logoReady) {
     return (
       <div className={`inline-flex items-center gap-1.5 ${className}`}>
         {showPreview && (

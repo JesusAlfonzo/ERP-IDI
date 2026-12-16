@@ -129,6 +129,11 @@ export const UpdateOrderSchema = z
   })
   .strict();
 
+const OptionalFutureOrTodayDateSchema = z
+  .union([FutureOrTodayDateSchema, z.literal(''), z.null()])
+  .optional()
+  .transform((val) => (val === '' || val === undefined ? null : val));
+
 const ReceiveOrderItemSchema = z
   .object({
     orderItemId: PositiveBigIntSchema,
@@ -138,7 +143,7 @@ const ReceiveOrderItemSchema = z
       .trim()
       .min(1, 'El número de lote (lotNumber) es obligatorio')
       .max(100, 'El número de lote no puede superar 100 caracteres'),
-    expirationDate: FutureOrTodayDateSchema,
+    expirationDate: OptionalFutureOrTodayDateSchema,
     locationId: PositiveIntSchema.optional(),
     requiresQuarantine: z.boolean().optional(),
   })

@@ -31,12 +31,12 @@ const styles = StyleSheet.create({
   summaryCard: {
     flexGrow: 1,
     minWidth: "22%",
-    borderWidth: 0.8,
-    borderColor: PDF_COLORS.borderLight,
+    borderWidth: 0.7,
+    borderColor: PDF_COLORS.borderFaint,
     borderStyle: "solid",
-    borderRadius: 3,
+    borderRadius: 4,
     backgroundColor: PDF_COLORS.bgSubtle,
-    padding: 5,
+    padding: 6,
     alignItems: "center",
   },
   summaryLabel: {

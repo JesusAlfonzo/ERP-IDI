@@ -11,6 +11,9 @@ import {
   RepeatReason,
   ConsumptionConcept,
   StockOwnership,
+  PaymentOrderSourceType,
+  PaymentOrderStatus,
+  TreasuryPaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { parseReportDate } from '../schemas/report.schema.js';
@@ -33,6 +36,7 @@ export interface CustomReportFilter {
   reportType?:
     | 'KARDEX'
     | 'SUPPLIER_PAYMENTS'
+    | 'TREASURY_PAYMENTS'
     | 'DEPARTMENT_CONSUMPTION'
     | 'BATCH_EXPIRATION'
     | 'USER_ACTIVITY'
@@ -47,6 +51,10 @@ export interface CustomReportFilter {
   movementType?: string;
   status?: string;
   search?: string;
+  bankAccountId?: number;
+  paymentMethod?: string;
+  currency?: string;
+  sourceType?: 'PURCHASE_ORDER' | 'SERVICE_ORDER';
 }
 
 export class ReportService {
@@ -1494,6 +1502,419 @@ export class ReportService {
           totalEstimatedUsd: Number(totalEstimatedUsd.toFixed(2)),
         },
         rows,
+      };
+    }
+
+    // 6. REPORTE DEDICADO DE PAGOS Y TESORERÍA
+    if (reportType === 'TREASURY_PAYMENTS') {
+      const startDateObj = filters.startDate ? new Date(filters.startDate) : undefined;
+      let endDateObj: Date | undefined;
+      if (filters.endDate) {
+        endDateObj = new Date(filters.endDate);
+        endDateObj.setHours(23, 59, 59, 999);
+      }
+
+      const validSourceType =
+        filters.sourceType &&
+        Object.values(PaymentOrderSourceType).includes(
+          filters.sourceType as PaymentOrderSourceType
+        )
+          ? (filters.sourceType as PaymentOrderSourceType)
+          : undefined;
+
+      // 6A. PAGOS EJECUTADOS (TreasuryPayment + TreasuryPaymentLine)
+      const paymentWhere: Prisma.TreasuryPaymentWhereInput = {};
+      if (startDateObj || endDateObj) {
+        paymentWhere.paymentDate = {};
+        if (startDateObj) paymentWhere.paymentDate.gte = startDateObj;
+        if (endDateObj) paymentWhere.paymentDate.lte = endDateObj;
+      }
+      if (filters.userId) {
+        paymentWhere.createdById = filters.userId;
+      }
+      if (
+        filters.status &&
+        Object.values(TreasuryPaymentStatus).includes(
+          filters.status as TreasuryPaymentStatus
+        )
+      ) {
+        paymentWhere.status = filters.status as TreasuryPaymentStatus;
+      }
+      if (filters.supplierId || validSourceType) {
+        paymentWhere.paymentOrder = {
+          ...(filters.supplierId ? { supplierId: filters.supplierId } : {}),
+          ...(validSourceType ? { sourceType: validSourceType } : {}),
+        };
+      }
+      if (filters.bankAccountId || filters.paymentMethod || filters.currency) {
+        paymentWhere.lines = {
+          some: {
+            ...(filters.bankAccountId ? { sourceAccountId: filters.bankAccountId } : {}),
+            ...(filters.paymentMethod ? { paymentMethod: filters.paymentMethod } : {}),
+            ...(filters.currency ? { currency: filters.currency } : {}),
+          },
+        };
+      }
+      if (filters.search) {
+        paymentWhere.OR = [
+          { paymentNumber: { contains: filters.search, mode: 'insensitive' } },
+          { notes: { contains: filters.search, mode: 'insensitive' } },
+          {
+            paymentOrder: {
+              paymentOrderNumber: { contains: filters.search, mode: 'insensitive' },
+            },
+          },
+          {
+            paymentOrder: {
+              beneficiaryName: { contains: filters.search, mode: 'insensitive' },
+            },
+          },
+          {
+            paymentOrder: {
+              supplier: { name: { contains: filters.search, mode: 'insensitive' } },
+            },
+          },
+          {
+            lines: {
+              some: {
+                referenceNumber: { contains: filters.search, mode: 'insensitive' },
+              },
+            },
+          },
+        ];
+      }
+
+      // 6B. ÓRDENES DE PAGO (PaymentOrder)
+      const poWhere: Prisma.PaymentOrderWhereInput = {};
+      if (startDateObj || endDateObj) {
+        poWhere.createdAt = {};
+        if (startDateObj) poWhere.createdAt.gte = startDateObj;
+        if (endDateObj) poWhere.createdAt.lte = endDateObj;
+      }
+      if (filters.userId) {
+        poWhere.createdById = filters.userId;
+      }
+      if (
+        filters.status &&
+        Object.values(PaymentOrderStatus).includes(
+          filters.status as PaymentOrderStatus
+        )
+      ) {
+        poWhere.status = filters.status as PaymentOrderStatus;
+      }
+      if (filters.supplierId) {
+        poWhere.supplierId = filters.supplierId;
+      }
+      if (validSourceType) {
+        poWhere.sourceType = validSourceType;
+      }
+      if (filters.currency) {
+        poWhere.debtCurrency = filters.currency;
+      }
+      if (filters.search) {
+        poWhere.OR = [
+          { paymentOrderNumber: { contains: filters.search, mode: 'insensitive' } },
+          { beneficiaryName: { contains: filters.search, mode: 'insensitive' } },
+          { concept: { contains: filters.search, mode: 'insensitive' } },
+          { supplier: { name: { contains: filters.search, mode: 'insensitive' } } },
+        ];
+      }
+
+      // 6C. MOVIMIENTOS BANCARIOS (BankAccountMovement)
+      const movWhere: Prisma.BankAccountMovementWhereInput = {};
+      if (startDateObj || endDateObj) {
+        movWhere.movementDate = {};
+        if (startDateObj) movWhere.movementDate.gte = startDateObj;
+        if (endDateObj) movWhere.movementDate.lte = endDateObj;
+      }
+      if (filters.userId) {
+        movWhere.createdById = filters.userId;
+      }
+      if (filters.bankAccountId) {
+        movWhere.bankAccountId = filters.bankAccountId;
+      }
+      if (filters.currency) {
+        movWhere.currency = filters.currency;
+      }
+      if (filters.search) {
+        movWhere.OR = [
+          { referenceNumber: { contains: filters.search, mode: 'insensitive' } },
+          { description: { contains: filters.search, mode: 'insensitive' } },
+          { bankAccount: { bankName: { contains: filters.search, mode: 'insensitive' } } },
+          { bankAccount: { holderName: { contains: filters.search, mode: 'insensitive' } } },
+        ];
+      }
+
+      const [rawPayments, rawPaymentOrders, rawBankMovements] = await Promise.all([
+        prisma.treasuryPayment.findMany({
+          where: paymentWhere,
+          include: {
+            lines: {
+              include: {
+                sourceAccount: true,
+              },
+            },
+            paymentOrder: {
+              include: {
+                supplier: true,
+                purchaseOrder: { select: { id: true, orderNumber: true } },
+                serviceOrder: { select: { id: true, serviceOrderNumber: true } },
+              },
+            },
+            createdBy: { select: { id: true, fullName: true, username: true } },
+            confirmedBy: { select: { id: true, fullName: true, username: true } },
+          },
+          orderBy: { paymentDate: 'desc' },
+          take: 500,
+        }),
+        prisma.paymentOrder.findMany({
+          where: poWhere,
+          include: {
+            supplier: true,
+            purchaseOrder: { select: { id: true, orderNumber: true } },
+            serviceOrder: { select: { id: true, serviceOrderNumber: true } },
+            createdBy: { select: { id: true, fullName: true, username: true } },
+            approvedBy: { select: { id: true, fullName: true, username: true } },
+            _count: { select: { payments: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 500,
+        }),
+        prisma.bankAccountMovement.findMany({
+          where: movWhere,
+          include: {
+            bankAccount: true,
+            paymentLine: {
+              include: {
+                payment: {
+                  include: {
+                    paymentOrder: {
+                      select: { paymentOrderNumber: true, beneficiaryName: true },
+                    },
+                  },
+                },
+              },
+            },
+            createdBy: { select: { id: true, fullName: true, username: true } },
+          },
+          orderBy: [{ movementDate: 'desc' }, { createdAt: 'desc' }],
+          take: 500,
+        }),
+      ]);
+
+      const formatSourceRef = (po: {
+        sourceType: PaymentOrderSourceType;
+        purchaseOrder?: { id: bigint; orderNumber: string } | null;
+        serviceOrder?: { id: bigint; serviceOrderNumber: string | null } | null;
+      }) => {
+        if (po.sourceType === PaymentOrderSourceType.PURCHASE_ORDER) {
+          return po.purchaseOrder ? `OC #${po.purchaseOrder.orderNumber}` : 'Orden de Compra';
+        }
+        if (po.serviceOrder?.serviceOrderNumber) {
+          return po.serviceOrder.serviceOrderNumber;
+        }
+        return po.serviceOrder ? `OS-${po.serviceOrder.id}` : 'Orden de Servicio';
+      };
+
+      const formatAccountLabel = (acc: {
+        bankName: string;
+        accountNumber: string | null;
+        currency: string;
+      }) => {
+        const suffix = acc.accountNumber ? ` (*${acc.accountNumber.slice(-4)})` : '';
+        return `${acc.bankName}${suffix}`;
+      };
+
+      let confirmedPaymentsCount = 0;
+      let annulledPaymentsCount = 0;
+      let totalDisbursedEquivalentUsd = 0;
+      const totalByCurrency: { USD: number; VED: number; EUR: number } = {
+        USD: 0,
+        VED: 0,
+        EUR: 0,
+      };
+
+      const payments = rawPayments.flatMap((p) => {
+        if (p.status === TreasuryPaymentStatus.CONFIRMADO) confirmedPaymentsCount += 1;
+        else if (p.status === TreasuryPaymentStatus.ANULADO) annulledPaymentsCount += 1;
+
+        const sourceRef = formatSourceRef(p.paymentOrder);
+        const createdByName = p.createdBy.fullName || p.createdBy.username;
+        const confirmedByName = p.confirmedBy
+          ? p.confirmedBy.fullName || p.confirmedBy.username
+          : null;
+
+        const matchingLines = p.lines.filter((line) => {
+          if (filters.bankAccountId && line.sourceAccountId !== filters.bankAccountId) {
+            return false;
+          }
+          if (filters.paymentMethod && line.paymentMethod !== filters.paymentMethod) {
+            return false;
+          }
+          if (filters.currency && line.currency !== filters.currency) {
+            return false;
+          }
+          return true;
+        });
+
+        if (matchingLines.length === 0) {
+          const eqUsd = Number(p.totalEquivalentInDebtCurrency || 0);
+          if (p.status === TreasuryPaymentStatus.CONFIRMADO) {
+            totalDisbursedEquivalentUsd += eqUsd;
+          }
+          return [
+            {
+              id: Number(p.id),
+              paymentId: Number(p.id),
+              paymentNumber: p.paymentNumber,
+              paymentOrderNumber: p.paymentOrder.paymentOrderNumber,
+              paymentDate: p.paymentDate,
+              beneficiary: p.paymentOrder.beneficiaryName,
+              supplierName: p.paymentOrder.supplier?.name || p.paymentOrder.beneficiaryName,
+              sourceType: p.paymentOrder.sourceType,
+              sourceRef,
+              bankAccountName: 'Sin cuenta',
+              paymentMethod: '-',
+              currency: p.paymentOrder.debtCurrency,
+              amountPaid: 0,
+              exchangeRateValue: 1,
+              equivalentUsd: Number(eqUsd.toFixed(2)),
+              referenceNumber: '-',
+              status: p.status,
+              createdBy: createdByName,
+              confirmedBy: confirmedByName,
+            },
+          ];
+        }
+
+        return matchingLines.map((line) => {
+          const amountPaid = Number(line.amountPaid || 0);
+          const exchangeRateValue = Number(line.exchangeRateValue || 1);
+          const equivalentUsd = Number(line.equivalentDebtAmount || 0);
+          const currKey =
+            line.currency === 'VES'
+              ? 'VED'
+              : line.currency === 'USD' || line.currency === 'VED' || line.currency === 'EUR'
+                ? line.currency
+                : null;
+
+          if (p.status === TreasuryPaymentStatus.CONFIRMADO) {
+            totalDisbursedEquivalentUsd += equivalentUsd;
+            if (currKey) {
+              totalByCurrency[currKey] += amountPaid;
+            }
+          }
+
+          return {
+            id: Number(line.id),
+            paymentId: Number(p.id),
+            paymentNumber: p.paymentNumber,
+            paymentOrderNumber: p.paymentOrder.paymentOrderNumber,
+            paymentDate: p.paymentDate,
+            beneficiary: p.paymentOrder.beneficiaryName,
+            supplierName: p.paymentOrder.supplier?.name || p.paymentOrder.beneficiaryName,
+            sourceType: p.paymentOrder.sourceType,
+            sourceRef,
+            bankAccountName: formatAccountLabel(line.sourceAccount),
+            paymentMethod: line.paymentMethod,
+            currency: line.currency,
+            amountPaid: Number(amountPaid.toFixed(2)),
+            exchangeRateValue: Number(exchangeRateValue.toFixed(4)),
+            equivalentUsd: Number(equivalentUsd.toFixed(2)),
+            referenceNumber: line.referenceNumber || '-',
+            status: p.status,
+            createdBy: createdByName,
+            confirmedBy: confirmedByName,
+          };
+        });
+      });
+
+      let totalPendingDebtUsd = 0;
+      const paymentOrders = rawPaymentOrders.map((po) => {
+        const totalDebtAmount = Number(po.totalDebtAmount || 0);
+        const paidAmount = Number(po.paidAmount || 0);
+        const remainingBalance = Number(po.remainingBalance || 0);
+
+        if (
+          po.status !== PaymentOrderStatus.ANULADA &&
+          po.status !== PaymentOrderStatus.RECHAZADA
+        ) {
+          totalPendingDebtUsd += remainingBalance;
+        }
+
+        return {
+          id: Number(po.id),
+          orderNumber: po.paymentOrderNumber,
+          sourceType: po.sourceType,
+          sourceRef: formatSourceRef(po),
+          beneficiary: po.beneficiaryName,
+          supplierName: po.supplier?.name || po.beneficiaryName,
+          concept: po.concept,
+          debtCurrency: po.debtCurrency,
+          totalDebtAmount: Number(totalDebtAmount.toFixed(2)),
+          paidAmount: Number(paidAmount.toFixed(2)),
+          remainingBalance: Number(remainingBalance.toFixed(2)),
+          status: po.status,
+          paymentsCount: po._count.payments,
+          createdAt: po.createdAt,
+          createdBy: po.createdBy.fullName || po.createdBy.username,
+          approvedBy: po.approvedBy
+            ? po.approvedBy.fullName || po.approvedBy.username
+            : null,
+        };
+      });
+
+      let totalBankOutflowUsd = 0;
+      const bankMovements = rawBankMovements.map((m) => {
+        const amount = Number(m.amount || 0);
+        const exchangeRateValue = Number(m.exchangeRateValue || 1);
+        const equivalentDebtAmount = Number(m.equivalentDebtAmount || 0);
+
+        if (m.type === 'EGRESO') {
+          totalBankOutflowUsd += equivalentDebtAmount;
+        }
+
+        return {
+          id: Number(m.id),
+          movementDate: m.movementDate,
+          bankAccountName: formatAccountLabel(m.bankAccount),
+          bankName: m.bankAccount.bankName,
+          type: m.type,
+          currency: m.currency,
+          amount: Number(amount.toFixed(2)),
+          exchangeRateValue: Number(exchangeRateValue.toFixed(4)),
+          equivalentDebtAmount: Number(equivalentDebtAmount.toFixed(2)),
+          referenceNumber: m.referenceNumber || '-',
+          description: m.description,
+          paymentNumber: m.paymentLine?.payment?.paymentNumber || null,
+          paymentOrderNumber:
+            m.paymentLine?.payment?.paymentOrder?.paymentOrderNumber || null,
+          createdBy: m.createdBy.fullName || m.createdBy.username,
+        };
+      });
+
+      return {
+        reportType: 'TREASURY_PAYMENTS',
+        generatedAt: now,
+        totalRecords: payments.length + paymentOrders.length + bankMovements.length,
+        summary: {
+          totalPaymentsCount: rawPayments.length,
+          confirmedPaymentsCount,
+          annulledPaymentsCount,
+          totalDisbursedEquivalentUsd: Number(totalDisbursedEquivalentUsd.toFixed(2)),
+          totalByCurrency: {
+            USD: Number(totalByCurrency.USD.toFixed(2)),
+            VED: Number(totalByCurrency.VED.toFixed(2)),
+            EUR: Number(totalByCurrency.EUR.toFixed(2)),
+          },
+          paymentOrdersCount: paymentOrders.length,
+          totalPendingDebtUsd: Number(totalPendingDebtUsd.toFixed(2)),
+          bankMovementsCount: bankMovements.length,
+          totalBankOutflowUsd: Number(totalBankOutflowUsd.toFixed(2)),
+        },
+        payments,
+        paymentOrders,
+        bankMovements,
       };
     }
 

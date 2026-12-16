@@ -23,8 +23,10 @@ export interface ProductDetail {
   description: string | null;
   conversionFactor: string | number;
   isTaxExempt: boolean;
+  requiresExpiration?: boolean;
   minStockAlert: number;
   isReagent: boolean;
+  isLabReagent?: boolean;
   isActive: boolean;
   totalStock: number;
   categoryId?: number;
@@ -51,6 +53,7 @@ export interface UpdateProductPayload {
   minStockAlert?: number;
   isReagent?: boolean;
   isTaxExempt?: boolean;
+  requiresExpiration?: boolean;
   isActive?: boolean;
 }
 

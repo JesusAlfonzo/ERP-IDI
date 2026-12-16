@@ -202,7 +202,7 @@ export const PurchasingClientService = {
         orderItemId: string | number;
         quantityReceived: number;
         lotNumber: string;
-        expirationDate: string;
+        expirationDate?: string | null;
         locationId?: number;
         requiresQuarantine?: boolean;
       }[];

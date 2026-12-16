@@ -305,13 +305,50 @@ function NewAdjustmentContent() {
     );
   }, [selectedProductDetail]);
 
-  const activeBatchesWithStock = useMemo(() => {
-    return productBatches.filter(
-      (b) => b.status === "DISPONIBLE" && Number(b.currentQuantity) > 0
-    );
-  }, [productBatches]);
-
   const isIncrement = adjustmentType === "ENTRADA_AJUSTE";
+  const isWasteType =
+    adjustmentType === "MERMA_ROTURA" || adjustmentType === "MERMA_VENCIMIENTO";
+
+  const activeBatchesWithStock = useMemo(() => {
+    const allowedStatuses = isWasteType
+      ? ["DISPONIBLE", "VENCIDO", "DEFECTUOSO"]
+      : ["DISPONIBLE"];
+    return productBatches.filter(
+      (b) => allowedStatuses.includes(b.status) && Number(b.currentQuantity) > 0
+    );
+  }, [productBatches, isWasteType]);
+
+  const selectableBatches = useMemo(() => {
+    if (isIncrement) {
+      return productBatches.filter(
+        (b) => !["EN_CUARENTENA", "DEFECTUOSO", "VENCIDO"].includes(b.status)
+      );
+    }
+    return activeBatchesWithStock;
+  }, [isIncrement, productBatches, activeBatchesWithStock]);
+
+  // Sincronizar lote seleccionado cuando cambia el tipo de ajuste o el producto
+  useEffect(() => {
+    if (isIncrement && entryBatchMode === "NEW") return;
+    if (selectableBatches.length === 0) {
+      setSelectedBatchId("");
+      return;
+    }
+    const stillValid = selectableBatches.some(
+      (b) => String(b.id) === String(selectedBatchId)
+    );
+    if (!stillValid) {
+      setSelectedBatchId(String(selectableBatches[0].id));
+    }
+  }, [selectableBatches, selectedBatchId, isIncrement, entryBatchMode]);
+
+  const productRequiresExpiration = useMemo(() => {
+    if (!selectedProductDetail) return true;
+    if (selectedProductDetail.isReagent || selectedProductDetail.isLabReagent) {
+      return true;
+    }
+    return selectedProductDetail.requiresExpiration !== false;
+  }, [selectedProductDetail]);
 
   const activeBatch = useMemo(() => {
     if (!selectedBatchId) return null;
@@ -374,6 +411,14 @@ function NewAdjustmentContent() {
         });
         return;
       }
+      if (productRequiresExpiration && !newExpirationDate) {
+        setFeedback({
+          status: "error",
+          message:
+            "Este producto es perecedero y requiere fecha de vencimiento obligatoria.",
+        });
+        return;
+      }
     } else {
       if (!selectedBatchId) {
         setFeedback({
@@ -415,8 +460,13 @@ function NewAdjustmentContent() {
         resMessage = res.message;
         newBalanceResult = res.newBalance;
       } else if (isIncrement && entryBatchMode === "NEW") {
+        const cleanRef = referenceDoc.trim();
+        const combinedReason =
+          cleanRef && cleanRef.length < 3
+            ? `[${cleanRef}] ${reason.trim()}`
+            : reason.trim();
         const res = await InventoryClientService.createAdjustment({
-          notes: referenceDoc.trim() || undefined,
+          notes: cleanRef.length >= 3 ? cleanRef : undefined,
           items: [
             {
               newBatch: {
@@ -430,21 +480,26 @@ function NewAdjustmentContent() {
               },
               action: "INCREMENTO",
               quantity: Number(quantity),
-              reason: reason.trim(),
+              reason: combinedReason,
             },
           ],
         });
         resMessage = res.message;
         newBalanceResult = res.newBalance;
       } else {
+        const cleanRef = referenceDoc.trim();
+        const combinedReason =
+          cleanRef && cleanRef.length < 3
+            ? `[${cleanRef}] ${reason.trim()}`
+            : reason.trim();
         const res = await InventoryClientService.createAdjustment({
-          notes: referenceDoc.trim() || undefined,
+          notes: cleanRef.length >= 3 ? cleanRef : undefined,
           items: [
             {
               batchId: Number(selectedBatchId),
               action: isIncrement ? "INCREMENTO" : "DECREMENTO",
               quantity: Number(quantity),
-              reason: reason.trim(),
+              reason: combinedReason,
             },
           ],
         });
@@ -845,17 +900,12 @@ function NewAdjustmentContent() {
                       value={selectedBatchId}
                       onChange={(e) => setSelectedBatchId(e.target.value)}
                       className="w-full bg-background border border-input rounded-lg px-3 py-2 text-xs text-foreground font-mono focus:ring-2 focus:ring-ring outline-none cursor-pointer"
-                      disabled={
-                        !isIncrement && activeBatchesWithStock.length === 0
-                      }
+                      disabled={selectableBatches.length === 0}
                     >
                       <option value="">-- Seleccionar Lote --</option>
-                      {(!isIncrement
-                        ? activeBatchesWithStock
-                        : productBatches
-                      ).map((b) => (
+                      {selectableBatches.map((b) => (
                         <option key={b.id} value={String(b.id)}>
-                          Lote #{b.lotNumber} · Saldo: {b.currentQuantity}{" "}
+                          Lote #{b.lotNumber} [{b.status}] · Saldo: {b.currentQuantity}{" "}
                           {unitLabel} · Ubicación:{" "}
                           {b.location?.name || "Almacén Central"} ·{" "}
                           {b.expirationDate
@@ -932,14 +982,22 @@ function NewAdjustmentContent() {
 
                     <div>
                       <Label className="block text-[11px] font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">
-                        Fecha de Vencimiento
+                        {productRequiresExpiration
+                          ? "Fecha de Vencimiento *"
+                          : "Fecha de Vencimiento (Opcional)"}
                       </Label>
                       <Input
                         type="date"
                         value={newExpirationDate}
                         onChange={(e) => setNewExpirationDate(e.target.value)}
                         className="h-9 text-xs font-mono bg-background"
+                        required={productRequiresExpiration}
                       />
+                      {!productRequiresExpiration && (
+                        <p className="text-[10px] text-muted-foreground mt-1">
+                          Producto no perecedero: puede dejarse vacío.
+                        </p>
+                      )}
                     </div>
 
                     <div>

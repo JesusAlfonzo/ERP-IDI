@@ -240,7 +240,7 @@ export const listStockMovements = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const pagination = getPaginationParams(req, 10, 100);
+    const pagination = getPaginationParams(req, 10, 500);
 
     const { batchId, productId, orderId, search, type, types, startDate, endDate } = req.query;
 

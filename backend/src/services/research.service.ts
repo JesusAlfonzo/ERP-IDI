@@ -760,6 +760,15 @@ export class ResearchService {
           throw createHttpError(404, `Producto ${item.productId} no encontrado`);
         }
 
+        const mustHaveExpiration =
+          product.requiresExpiration || product.isReagent || product.isLabReagent;
+        if (mustHaveExpiration && !parsedExp) {
+          throw createHttpError(
+            400,
+            `El producto "${product.name}" es perecedero y requiere fecha de vencimiento obligatoria en donaciones (lote ${item.lotNumber})`
+          );
+        }
+
         const yieldPerUnit =
           product.theoreticalYield || Number(product.conversionFactor) || 1;
         const initialTheoreticalUses = item.quantity * yieldPerUnit;

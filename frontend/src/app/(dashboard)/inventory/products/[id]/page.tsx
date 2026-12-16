@@ -84,6 +84,7 @@ export default function ProductDetailPage() {
   const [editMinStockAlert, setEditMinStockAlert] = useState<number | "">(5);
   const [editIsReagent, setEditIsReagent] = useState(false);
   const [editIsTaxExempt, setEditIsTaxExempt] = useState(false);
+  const [editRequiresExpiration, setEditRequiresExpiration] = useState(true);
   const [editIsActive, setEditIsActive] = useState(true);
 
   const [canManageStatus] = useState(() => {
@@ -130,6 +131,11 @@ export default function ProductDetailPage() {
     setEditMinStockAlert(product.minStockAlert ?? 5);
     setEditIsReagent(Boolean(product.isReagent));
     setEditIsTaxExempt(Boolean(product.isTaxExempt));
+    setEditRequiresExpiration(
+      Boolean(product.isReagent) ||
+        Boolean(product.isLabReagent) ||
+        product.requiresExpiration !== false
+    );
     setEditIsActive(product.isActive !== false);
 
     setIsEditDialogOpen(true);
@@ -189,6 +195,7 @@ export default function ProductDetailPage() {
         minStockAlert: editMinStockAlert === "" ? 0 : Number(editMinStockAlert),
         isReagent: editIsReagent,
         isTaxExempt: editIsTaxExempt,
+        requiresExpiration: editIsReagent ? true : editRequiresExpiration,
         isActive: editIsActive,
       });
 
@@ -951,7 +958,31 @@ export default function ProductDetailPage() {
               </div>
               <Checkbox
                 checked={editIsReagent}
-                onCheckedChange={(val) => setEditIsReagent(Boolean(val))}
+                onCheckedChange={(val) => {
+                  const next = Boolean(val);
+                  setEditIsReagent(next);
+                  if (next) setEditRequiresExpiration(true);
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between p-3 rounded-lg border border-amber-500/30 bg-amber-500/5">
+              <div className="pr-3">
+                <span className="text-xs font-semibold block text-foreground">
+                  Requiere Fecha de Vencimiento (Producto Perecedero)
+                </span>
+                <span className="text-[11px] text-muted-foreground block">
+                  {editIsReagent
+                    ? "Obligatorio automáticamente para reactivos de laboratorio."
+                    : "Desmarcar para productos que no vencen (ej. engrapadoras, papelería)."}
+                </span>
+              </div>
+              <Checkbox
+                checked={editIsReagent ? true : editRequiresExpiration}
+                disabled={editIsReagent}
+                onCheckedChange={(val) =>
+                  setEditRequiresExpiration(Boolean(val))
+                }
               />
             </div>
 

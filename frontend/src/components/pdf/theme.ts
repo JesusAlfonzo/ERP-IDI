@@ -41,13 +41,24 @@ export const PDF_FONTS = {
   oblique: "Helvetica-Oblique",
 };
 
+/**
+ * Ruta pública del logotipo oficial de IAC.
+ * Colocar el archivo `frontend/public/iac-logo.png` reemplaza automáticamente
+ * el emblema vectorial de `PdfIacLogo.tsx` en todos los documentos PDF.
+ */
+export const PDF_LOGO_PATH = "/iac-logo.png";
+
 export const PDF_INSTITUTION = {
-  name: "INMUNOLOGIA ASOCIACION CIVIL",
-  fullName: "Instituto de Inmunología \"Dr. Nicolás E. Bianco Colmenares\"",
+  name: "INMUNOLOGÍA ASOCIACIÓN CIVIL (IAC)",
+  fullName: 'Instituto de Inmunología "Dr. Nicolás E. Bianco Colmenares"',
   subName: "Facultad de Medicina · Universidad Central de Venezuela (UCV)",
   rif: "J-30710739-1",
-  address: "Edif. Instituto de Inmunología, Ciudad Universitaria, Caracas 1050, Venezuela",
+  address:
+    "Edif. Instituto de Inmunología, Ciudad Universitaria, Caracas 1050, Venezuela",
+  addressShort:
+    "Edif. Instituto de Inmunología, Ciudad Universitaria, Caracas 1050",
   contactEmail: "contacto@idi.org.ve · administracion@idi.org.ve",
   phone: "+58 (212) 605-3500 / 605-3501",
-  systemSignature: "ERP-IDI v2.0 · Plataforma Integral de Gestión Biomédica y Analítica",
+  systemSignature:
+    "ERP-IDI v2.0 · Plataforma Integral de Gestión Biomédica y Analítica",
 };
